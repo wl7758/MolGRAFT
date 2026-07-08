@@ -2,6 +2,8 @@
 
 MolGRAFT combines a pretrained MolMCL molecular graph encoder with feature-grounded textual descriptions. Frozen language-model embeddings are adapted by a lightweight text branch and integrated with hierarchical graph states through residual cross-modal augmentation. Prototype-response regularization supplies the auxiliary alignment signal.
 
+![MolGRAFT model workflow](assets/model_workflow.png)
+
 ## Supported tasks
 
 | Setting | Datasets | Metric | Main config |
