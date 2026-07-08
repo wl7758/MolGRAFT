@@ -199,7 +199,7 @@ python -u main/main_multitask.py --config_file configs/config_multitask_full_aux
 python -u main/main_multitask.py --config_file configs/config_multitask_full_aux03.yaml --dataset toxcast --text_model scibert --seed 2025 --runs 5
 ```
 
-The commands report the mean and population standard deviation over seeds 2025–2029. Best-validation checkpoints are saved under `runs/`, which is ignored by Git.
+The commands report the mean and population standard deviation over repeated runs. Best-validation checkpoints are saved under `runs/`, which is ignored by Git.
 
 ## Ablations
 
