@@ -12,7 +12,7 @@ MolGRAFT combines a pretrained MolMCL molecular graph encoder with feature-groun
 | Multitask classification | ClinTox, SIDER, Tox21, ToxCast | Macro ROC-AUC over valid tasks | `configs/config_multitask_full_aux03.yaml` |
 | Regression | ESOL, FreeSolv, Lipophilicity | RMSE / MAE | `configs/config_regression_best.yaml` |
 
-The paper-facing protocol uses an 80/10/10 split, split seed 42, and five training seeds from 2025 through 2029.
+The paper-facing protocol uses an 80/10/10 split with split seed 42.
 
 ## What is included
 
@@ -246,7 +246,6 @@ Download the GIN checkpoint from the official MolMCL checkpoint folder, save it 
 
 - Split ratio: 80/10/10.
 - Split seed: 42.
-- Training seeds: 2025, 2026, 2027, 2028, and 2029.
 - Classification selection/reporting metric: ROC-AUC.
 - Regression targets are standardized for optimization and transformed back for reported RMSE/MAE.
 - Multitask labels equal to `-1` are treated as missing and excluded from loss and metric calculations.
