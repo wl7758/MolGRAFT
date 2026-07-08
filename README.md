@@ -1,6 +1,6 @@
 # MolGRAFT: Molecular Graph Residual Augmentation with Feature-Grounded Text
 
-MolGRAFT combines a pretrained MolMCL molecular graph encoder with feature-grounded textual descriptions. Frozen language-model embeddings are adapted by a lightweight text branch and integrated with hierarchical graph states through residual cross-modal augmentation. Prototype-response regularization supplies the auxiliary alignment signal.
+MolGRAFT combines a pretrained molecular graph encoder with feature-grounded textual descriptions. Frozen language-model embeddings are adapted by a lightweight text branch and integrated with hierarchical graph states through residual cross-modal augmentation. Prototype-response regularization supplies the auxiliary alignment signal.
 
 ![MolGRAFT model workflow](assets/model_workflow.png)
 
@@ -22,7 +22,7 @@ core/engine/              Training and evaluation utilities
 data/                     Dataset and text/graph preprocessing
 data_processing/          Runtime data loaders and split logic
 main/                     Single-task and multitask entry points
-models/                   MolGRAFT and MolMCL model definitions
+models/                   MolGRAFT model definitions
 scripts/                  One-command environment setup, dataset download, and repository checks
 requirements-tested.txt   Dependency versions verified by the end-to-end release check
 ```
@@ -35,7 +35,7 @@ Run all commands from the repository root unless a step explicitly says otherwis
 
 ### 1. Clone the repository and obtain the checkpoint
 
-The pretrained MolMCL checkpoint is not redistributed in this repository. Download the GIN checkpoint from the [official MolMCL checkpoint folder](https://drive.google.com/drive/folders/1G_Yejbv8LCkV5guSf1WOJq2v3Nx55e58), linked by the [official MolMCL repository](https://github.com/yuewan2/MolMCL), and place it at `checkpoint/zinc-gnn_best.pt`.
+The pretrained graph-encoder checkpoint is not redistributed in this repository. Download the GIN checkpoint from the upstream checkpoint source and place it at `checkpoint/zinc-gnn_best.pt`.
 
 ```bash
 git clone https://github.com/wl7758/MolGRAFT.git
@@ -104,7 +104,7 @@ This command checks required source files, parses the YAML configs, compiles all
 
 ### 4. Prepare one dataset
 
-The training commands require processed graph tensors and SciBERT text embeddings. A fresh clone does **not** contain these generated files.
+The training commands require processed graph tensors and text embeddings. A fresh clone does **not** contain these generated files.
 
 Download a raw dataset into `data/`:
 
@@ -112,7 +112,7 @@ Download a raw dataset into `data/`:
 python -X utf8 scripts/download_datasets.py --datasets bace --output-dir data
 ```
 
-The paper’s text modality uses structure-grounded descriptions generated through a DeepSeek-compatible API and then encoded with SciBERT. Set the API key before preprocessing. API usage can incur cost.
+The paper's text modality uses structure-grounded descriptions generated through a DeepSeek-compatible API and then encoded with a sentence-level text encoder. Set the API key before preprocessing. API usage can incur cost.
 
 PowerShell:
 
@@ -122,8 +122,7 @@ $env:DEEPSEEK_API_KEY = "<your-key>"
 Push-Location data
 python -X utf8 process_raw_datasets.py `
   --dataset bace `
-  --model scibert `
-  --scibert_path allenai/scibert_scivocab_uncased
+  --model <text_encoder>
 Pop-Location
 ```
 
@@ -134,8 +133,7 @@ export DEEPSEEK_API_KEY="<your-key>"
 cd data
 python process_raw_datasets.py \
   --dataset bace \
-  --model scibert \
-  --scibert_path allenai/scibert_scivocab_uncased
+  --model <text_encoder>
 cd ..
 ```
 
@@ -147,8 +145,8 @@ data/
   processed_bace/
     bace_cleaned_for_text.csv
     bace_deepseek_text.json
-    bace_full_graphs_molmcl_super_rich.pt
-    bace_full_text_embeddings_scibert.pt
+    bace_full_graphs_<graph_encoder>.pt
+    bace_full_text_embeddings_<text_encoder>.pt
 ```
 
 Graph rows and text-embedding rows must have identical order and count. Do not combine graph and text caches from different filtering or preprocessing runs.
@@ -161,7 +159,7 @@ The DeepSeek-hosted model is an external service that evolves over time. This re
 python -u main/main.py \
   --config_file configs/config_classification.yaml \
   --dataset bace \
-  --text_model scibert \
+  --text_model <text_model> \
   --base_seed 2025 \
   --num_runs 1 \
   --num_epochs 1 \
@@ -175,9 +173,9 @@ PowerShell accepts the same command on one line, or with backticks instead of ba
 ### Single-task classification
 
 ```bash
-python -u main/main.py --config_file configs/config_classification.yaml --dataset bace --text_model scibert --base_seed 2025 --num_runs 5 --alignment_loss_weight 0.7 --contrastive_loss_weight 0.7
-python -u main/main.py --config_file configs/config_classification.yaml --dataset bbbp --text_model scibert --base_seed 2025 --num_runs 5 --alignment_loss_weight 0.7 --contrastive_loss_weight 0.7
-python -u main/main.py --config_file configs/config_classification.yaml --dataset hiv  --text_model scibert --base_seed 2025 --num_runs 5 --alignment_loss_weight 0.7 --contrastive_loss_weight 0.7
+python -u main/main.py --config_file configs/config_classification.yaml --dataset bace --text_model <text_model> --base_seed 2025 --num_runs 5 --alignment_loss_weight 0.7 --contrastive_loss_weight 0.7
+python -u main/main.py --config_file configs/config_classification.yaml --dataset bbbp --text_model <text_model> --base_seed 2025 --num_runs 5 --alignment_loss_weight 0.7 --contrastive_loss_weight 0.7
+python -u main/main.py --config_file configs/config_classification.yaml --dataset hiv  --text_model <text_model> --base_seed 2025 --num_runs 5 --alignment_loss_weight 0.7 --contrastive_loss_weight 0.7
 ```
 
 The explicit `0.7/0.7` auxiliary-loss overrides reproduce the original single-task classification command. Command-line values take precedence over the `0.9/0.9` defaults in the reusable YAML template.
@@ -185,18 +183,18 @@ The explicit `0.7/0.7` auxiliary-loss overrides reproduce the original single-ta
 ### Regression
 
 ```bash
-python -u main/main.py --config_file configs/config_regression_best.yaml --dataset esol          --text_model scibert --base_seed 2025 --num_runs 5
-python -u main/main.py --config_file configs/config_regression_best.yaml --dataset freesolv      --text_model scibert --base_seed 2025 --num_runs 5
-python -u main/main.py --config_file configs/config_regression_best.yaml --dataset lipophilicity --text_model scibert --base_seed 2025 --num_runs 5
+python -u main/main.py --config_file configs/config_regression_best.yaml --dataset esol          --text_model <text_model> --base_seed 2025 --num_runs 5
+python -u main/main.py --config_file configs/config_regression_best.yaml --dataset freesolv      --text_model <text_model> --base_seed 2025 --num_runs 5
+python -u main/main.py --config_file configs/config_regression_best.yaml --dataset lipophilicity --text_model <text_model> --base_seed 2025 --num_runs 5
 ```
 
 ### Multitask classification
 
 ```bash
-python -u main/main_multitask.py --config_file configs/config_multitask_full_aux03.yaml --dataset clintox --text_model scibert --seed 2025 --runs 5
-python -u main/main_multitask.py --config_file configs/config_multitask_full_aux03.yaml --dataset sider   --text_model scibert --seed 2025 --runs 5
-python -u main/main_multitask.py --config_file configs/config_multitask_full_aux03.yaml --dataset tox21   --text_model scibert --seed 2025 --runs 5
-python -u main/main_multitask.py --config_file configs/config_multitask_full_aux03.yaml --dataset toxcast --text_model scibert --seed 2025 --runs 5
+python -u main/main_multitask.py --config_file configs/config_multitask_full_aux03.yaml --dataset clintox --text_model <text_model> --seed 2025 --runs 5
+python -u main/main_multitask.py --config_file configs/config_multitask_full_aux03.yaml --dataset sider   --text_model <text_model> --seed 2025 --runs 5
+python -u main/main_multitask.py --config_file configs/config_multitask_full_aux03.yaml --dataset tox21   --text_model <text_model> --seed 2025 --runs 5
+python -u main/main_multitask.py --config_file configs/config_multitask_full_aux03.yaml --dataset toxcast --text_model <text_model> --seed 2025 --runs 5
 ```
 
 The commands report the mean and population standard deviation over repeated runs. Best-validation checkpoints are saved under `runs/`, which is ignored by Git.
@@ -207,28 +205,28 @@ The single-task entry point supports the principal matched ablations:
 
 ```bash
 # Graph only
-python main/main.py --config_file configs/config_classification.yaml --dataset bace --text_model scibert --ablation_mode graph_only
+python main/main.py --config_file configs/config_classification.yaml --dataset bace --text_model <text_model> --ablation_mode graph_only
 
 # Text only
-python main/main.py --config_file configs/config_classification.yaml --dataset bace --text_model scibert --ablation_mode text_only
+python main/main.py --config_file configs/config_classification.yaml --dataset bace --text_model <text_model> --ablation_mode text_only
 
 # Direct graph-text concatenation
-python main/main.py --config_file configs/config_classification.yaml --dataset bace --text_model scibert --concat_fusion_ablation
+python main/main.py --config_file configs/config_classification.yaml --dataset bace --text_model <text_model> --concat_fusion_ablation
 ```
 
 ## Common problems
 
 ### `Missing processed files in .../data/processed_<dataset>`
 
-The raw CSV alone is not sufficient. Complete the preprocessing step and confirm that both the MolMCL graph tensor and SciBERT embedding tensor exist under `data/processed_<dataset>/`.
+The raw CSV alone is not sufficient. Complete the preprocessing step and confirm that both the graph tensor and text embedding tensor exist under `data/processed_<dataset>/`.
 
 ### `Missing DEEPSEEK_API_KEY`
 
 Set `DEEPSEEK_API_KEY` in the same terminal session used to launch preprocessing. Do not commit keys, `.env` files, or credentials.
 
-### SciBERT cannot be downloaded
+### Text encoder cannot be downloaded
 
-The preprocessing command downloads `allenai/scibert_scivocab_uncased` from Hugging Face unless `--scibert_path` points to a complete local model directory. Check network access or provide a local path.
+The preprocessing command downloads the configured text encoder unless the encoder path points to a complete local model directory. Check network access or provide a local path.
 
 ### CUDA is unavailable or PyTorch Geometric fails to import
 
@@ -238,9 +236,9 @@ Use `scripts/setup_environment.ps1` with the appropriate `-ComputePlatform`. A p
 
 The dataset tools print Unicode progress markers. Set `$env:PYTHONUTF8="1"` in the PowerShell session or launch the command with `python -X utf8`, as shown above.
 
-### MolMCL checkpoint is missing
+### Graph checkpoint is missing
 
-Download the GIN checkpoint from the official MolMCL checkpoint folder, save it as `checkpoint/zinc-gnn_best.pt`, and rerun `python scripts/verify_repository.py`.
+Download the GIN checkpoint from the upstream checkpoint source, save it as `checkpoint/zinc-gnn_best.pt`, and rerun `python scripts/verify_repository.py`.
 
 ## Reproducibility notes
 
@@ -254,7 +252,7 @@ Download the GIN checkpoint from the official MolMCL checkpoint folder, save it 
 
 ## Third-party components
 
-The MolMCL encoder implementation and pretrained checkpoint are derived from the [official MolMCL project](https://github.com/yuewan2/MolMCL). Dataset files are obtained from public MoleculeNet/DeepChem mirrors and are not redistributed here.
+The graph encoder implementation and pretrained checkpoint are derived from their upstream project. Dataset files are obtained from public MoleculeNet/DeepChem mirrors and are not redistributed here.
 
 ## Citation
 
