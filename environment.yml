@@ -1,0 +1,6 @@
+name: molgraft
+channels:
+  - conda-forge
+dependencies:
+  - python=3.10.20
+  - pip

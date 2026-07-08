@@ -1,0 +1,84 @@
+# Unified best regression setting found locally.
+# Same hyperparameters are used for ESOL, FreeSolv, and Lipophilicity.
+# Full model: MolMCL GNN + SciBERT text + RDKit functional-group correction branch.
+
+task_type: regression
+text_model_type: scibert
+
+device: cuda
+num_epochs: 100
+batch_size: 128
+lr: 0.00008
+weight_decay: 0.0001
+cosine_Tmax: 100
+scheduler: cosine
+
+regression_target_standardize: true
+regression_loss: smoothl1
+smoothl1_beta: 0.5
+
+prediction_loss_weight: 1.0
+alignment_loss_weight: 0.05
+contrastive_loss_weight: 0.05
+pred_only_epochs: 30
+warmup_epochs: 20
+grad_clip_norm: 5.0
+
+enable_pairwise_ranking_loss: false
+rank_margin: 0.2
+rank_loss_weight: 0.0
+
+enable_descriptor_auxiliary_loss: false
+descriptor_aux_loss_weight: 0.0
+enable_descriptor_fusion_branch: true
+descriptor_fusion_include_fragments: true
+
+data:
+  split_strategy: auto
+  split_seed: 42
+  val_ratio: 0.1
+  test_ratio: 0.1
+
+ablation:
+  mode: full
+
+model_args:
+  task_type: regression
+  text_model_type: scibert
+  gnn_type: molmcl
+  molmcl_checkpoint: checkpoint/zinc-gnn_best.pt
+  gnn_hidden_dims: [256, 256, 256, 256]
+
+  text_input_projection_dim: 256
+  text_hidden_dim: 256
+  text_num_layers: 4
+
+  cross_modal_update_scale: 0.1
+  concat_fusion_ablation: false
+
+  regression_head_type: mlp
+  regression_head_hidden_dim: 256
+  regression_head_dropout: 0.05
+  enable_learnable_layer_aggregation: true
+
+  enable_descriptor_auxiliary_loss: false
+  enable_descriptor_fusion_branch: true
+  descriptor_fusion_include_fragments: true
+  descriptor_fusion_hidden_dim: 192
+  descriptor_fusion_dropout: 0.05
+  descriptor_fusion_mode: correction
+  descriptor_fusion_gate_init: 0.2
+  descriptor_fusion_scale: 1.0
+
+  num_classes: 1
+  num_targets: 1
+  num_prototypes: 5
+  value_range: null
+
+  num_proto_per_class: 5
+  proto_top_k: 5
+  temperature: 0.1
+
+  enable_multilayer_supervision: true
+  enable_modal_proto_alignment: true
+  enable_contrastive_loss: true

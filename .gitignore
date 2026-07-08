@@ -1,0 +1,54 @@
+# Python and tooling
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+
+# Environments and editors
+.venv/
+venv/
+env/
+.idea/
+.vscode/
+
+# Credentials and local configuration
+.env
+.env.*
+!.env.example
+*credentials*
+*secret*
+
+# Raw/processed data and generated text
+data/*.csv
+data/*.sdf
+data/processed_*/
+processed_*/
+*.json.partial
+
+# Training outputs and reports
+runs/
+outputs/
+reports/
+tsne_outputs/
+*.log
+
+# Local model caches and generated weights
+hf_cache/
+hf_models/
+scibert/
+*.pt
+*.pth
+*.ckpt
+*.bin
+*.safetensors
+*.onnx
+
+# Temporary and OS files
+tmp/
+*.tmp
+*.bak
+~$*
+.DS_Store
+Thumbs.db

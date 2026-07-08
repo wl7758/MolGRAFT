@@ -1,0 +1,93 @@
+# 统一配置模板：二分类 / 多分类 / 回归 / 多任务（sider/tox21/toxcast）
+#
+# 设计目标：你后续“切任务”时 **只改一行 task_type**（必要时再改 dataset）。
+# - classification: 单任务分类（支持二分类/多分类）
+# - regression:     单任务回归（esol/freesolv/lipophilicity 等）
+# - multitask:      多任务多标签（sider/tox21/toxcast）
+#
+
+task_type: classification
+# ----------------------------------------------------------------------------
+# Backbone selection (paper-style flexible architecture)
+# ----------------------------------------------------------------------------
+# 文本模态 backbone / embedding source：scibert / bert / qwen / llama
+text_model_type: scibert
+# ----------------------------------------------------------------------------
+# Training hyper-params
+# ----------------------------------------------------------------------------
+device: cuda
+num_epochs: 100
+batch_size: 128
+lr: 0.00008
+weight_decay: 0.0001
+cosine_Tmax: 100
+scheduler: cosine
+
+# Ensure prototype alignment / contrastive losses are enabled from epoch 1
+# pred_only_epochs: 0
+# warmup_epochs: 0
+
+# MolGRAFT loss weights (paper Eq.29)
+prediction_loss_weight: 0.9
+alignment_loss_weight: 0.9
+contrastive_loss_weight: 0.9
+
+# ----------------------------------------------------------------------------
+# Data split (runtime split)
+# ----------------------------------------------------------------------------
+data:
+  split_strategy: auto
+  split_seed: 42
+  val_ratio: 0.1
+  test_ratio: 0.1
+
+
+# ----------------------------------------------------------------------------
+# Ablation
+# ----------------------------------------------------------------------------
+ablation:
+  mode: full   # full / graph_only / text_only
+
+# ----------------------------------------------------------------------------
+# Model args
+# ----------------------------------------------------------------------------
+model_args:
+  # 允许写 auto；main 会用 task_type 覆盖
+  task_type: classification
+  # ---- Graph encoder ----
+  # 图模态 backbone：gin / gcn / gat / gmt / molmcl
+  gnn_type: molmcl
+  molmcl_checkpoint: checkpoint/zinc-gnn_best.pt
+  gnn_hidden_dims: [256, 256, 256, 256]
+
+  # ---- Text projection + interaction ----
+  text_input_projection_dim: 256
+  text_hidden_dim: 256
+  text_num_layers: 4
+  concat_fusion_ablation: false    #true时为仅拼接，false为正常（开启crossattention）
+
+  # ---- Classification (single-task) ----
+  # 二分类一般是 2；
+  # 回归时 main 会强制改成 1。
+  num_classes: 2
+  # ---- Multitask (SIDER/TOX21/TOXCAST) ----
+  num_tasks: null
+
+  # ---- Regression (single-task) ----
+  # 这 3 个字段只在 task_type=regression 时会被模型使用；
+  # classification/multitask 时可以保留，不需要手动删。
+  num_targets: 1
+  # Paper default N=5 (prototypes per class). Keep consistent with num_proto_per_class below.
+  num_prototypes: 5
+  # 留空即可：main 会自动从 train y 计算(min,max)并额外加 5% buffer
+  value_range: null
+
+  # ---- Prototypes ----
+  num_proto_per_class: 5
+  proto_top_k: 5
+  temperature: 0.1
+
+  # ---- Loss switches ----
+  enable_multilayer_supervision: True
+  enable_modal_proto_alignment: True
+  enable_contrastive_loss: True

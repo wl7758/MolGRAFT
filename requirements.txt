@@ -1,0 +1,13 @@
+# Flexible dependency ranges for custom environments.
+# The one-command setup uses requirements-tested.txt for the verified versions.
+numpy>=1.26,<2.0
+pandas>=2.0,<3.0
+PyYAML>=6.0,<7.0
+scikit-learn>=1.3,<2.0
+matplotlib>=3.7,<4.0
+rdkit>=2023.9
+torch>=2.1
+torch-geometric>=2.5
+transformers>=4.40,<5.0
+tqdm>=4.64
+openai>=1.0

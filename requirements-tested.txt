@@ -1,0 +1,13 @@
+# Versions verified by the 2026-07-01 Windows/CUDA release check.
+# PyTorch is installed separately by scripts/setup_environment.ps1 so the
+# correct CPU/CUDA wheel is selected before these packages are installed.
+numpy==1.26.4
+pandas==2.3.3
+PyYAML==6.0.3
+scikit-learn==1.7.2
+matplotlib==3.10.9
+rdkit==2026.3.3
+torch-geometric==2.8.0
+transformers==4.57.6
+tqdm==4.68.3
+openai==2.44.0
