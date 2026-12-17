@@ -9,7 +9,7 @@ Fixes:
 
 Features:
 - Loads processed_{dataset}/{dataset}_full_graphs.pt and text embeddings .pt
-- Best-effort stratified 80/10/10 split for multilabel data
+- Read fixed scaffold indices when specified in the configuration
 - Optional speed path: attach per-graph text embedding as g.text_embed
 """
 
@@ -29,7 +29,7 @@ except Exception:
     train_test_split = None
 
 
-from data_processing.scaffold_split import split_options, split_and_record, record_partition
+from data_processing.scaffold_split import FIXED_SCAFFOLD, split_options, split_and_record, record_partition
 
 
 def _project_root() -> str:
@@ -54,12 +54,12 @@ def _resolve_processed_dir(dataset: str, cfg: Dict[str, Any]) -> str:
     root = _project_root()
     if cfg.get('data_root'):
         data_root = os.path.abspath(os.path.join(root, str(cfg['data_root'])))
-        official_dir = os.path.join(data_root, f'processed_{dataset}')
-        if data_cfg.get('split_protocol') == 'scage_official_scaffold_v1':
-            if not os.path.isdir(official_dir):
-                raise FileNotFoundError(f'SCAGE official feature cache must be prepared first: {official_dir}')
-            return official_dir
-        cand_dirs.insert(0, official_dir)
+        processed_dir = os.path.join(data_root, f'processed_{dataset}')
+        if data_cfg.get('split_protocol') == FIXED_SCAFFOLD:
+            if not os.path.isdir(processed_dir):
+                raise FileNotFoundError(f'Missing {processed_dir}. Run scripts/prepare_splits.py --datasets {dataset} first.')
+            return processed_dir
+        cand_dirs.insert(0, processed_dir)
     cand_dirs.extend([
         os.path.join(root, "processed_data", dataset),
         os.path.join(root, "data", f"processed_{dataset}"),
@@ -205,7 +205,7 @@ def _build_stratify_key(y_mat: np.ndarray) -> np.ndarray:
 def _iterative_multilabel_split(n: int, seed: int, y_multilabel: np.ndarray) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Greedy iterative split for sparse multilabel datasets.
 
-    The proxy count split used by the original loader can leave rare MUV labels with no
+    The proxy count split used by the original loader can leave rare labels with no
     validation positives. This split first reserves positive examples for each task in
     train/valid/test, then fills the remaining capacity randomly.
     """
@@ -250,7 +250,7 @@ def _iterative_multilabel_split(n: int, seed: int, y_multilabel: np.ndarray) -> 
         return True
 
     # Rare tasks are placed first, prioritizing validation/test positives because these
-    # are the bottleneck for a meaningful validation ROC-AUC on MUV.
+    # are the bottleneck for a meaningful validation ROC-AUC.
     task_order = [int(t) for t in np.argsort(np.where(pos_counts > 0, pos_counts, np.iinfo(np.int64).max))]
     for task in task_order:
         if pos_counts[task] <= 0:

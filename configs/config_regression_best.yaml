@@ -1,7 +1,4 @@
-# Unified best regression setting found locally.
-# Same hyperparameters are used for ESOL, FreeSolv, and Lipophilicity.
-# Full model: MolMCL GNN + SciBERT text + RDKit functional-group correction branch.
-
+# Regression on ESOL, FreeSolv and Lipophilicity.
 task_type: regression
 text_model_type: scibert
 
@@ -33,9 +30,9 @@ descriptor_aux_loss_weight: 0.0
 enable_descriptor_fusion_branch: true
 descriptor_fusion_include_fragments: true
 
-data_root: data/scage_official
+data_root: data/aligned
 data:
-  split_protocol: scage_official_scaffold_v1
+  split_protocol: fixed_scaffold_v1
   split_strategy: scaffold
   split_seed: 42
   val_ratio: 0.1

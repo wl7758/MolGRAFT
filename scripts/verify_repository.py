@@ -3,9 +3,11 @@
 
 from __future__ import annotations
 
+import ast
 import hashlib
 import json
 import py_compile
+import re
 import sys
 import tempfile
 from pathlib import Path
@@ -33,7 +35,8 @@ EXPECTED = [
     "models/token_attention.py",
     "data_processing/scaffold_split.py",
     "configs/scaffold_splits.json",
-    "scripts/prepare_scage_official.py",
+    "scripts/download_datasets.py",
+    "scripts/prepare_splits.py",
     "data/process_raw_datasets.py",
     "data/user_text_scripts/tomol.py",
     "data/user_text_scripts/sdf_to_deepseek_desc2.py",
@@ -67,6 +70,45 @@ def sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
+def read_registry(filename: str, name: str):
+    """Read a literal from a script without importing the training dependencies."""
+    tree = ast.parse((ROOT / filename).read_text(encoding="utf-8"))
+    for node in tree.body:
+        if isinstance(node, (ast.Assign, ast.AnnAssign)):
+            target = node.target if isinstance(node, ast.AnnAssign) else node.targets[0]
+            if isinstance(target, ast.Name) and target.id == name:
+                return ast.literal_eval(node.value)
+    fail(f"Missing {name} in {filename}")
+
+
+def check_datasets(splits: dict) -> None:
+    downloads = read_registry("scripts/download_datasets.py", "DATASETS")
+    inputs = read_registry("data/process_raw_datasets.py", "DATASET_CONFIGS")
+    if set(downloads) != set(splits) or set(inputs) != set(splits):
+        fail("Download, preprocessing and split datasets differ")
+    for name, spec in inputs.items():
+        if downloads[name]["filename"] != spec["file"]:
+            fail(f"Raw filename mismatch for {name}")
+
+    multi = {d for d in inputs if inputs[d]["task_type"] == "multitask"}
+    regression = {d for d in inputs if inputs[d]["task_type"] == "regression"}
+    classification = set(inputs) - regression
+    if read_registry("main/main.py", "MULTITASK_DATASETS") != multi:
+        fail("Training and preprocessing disagree on multiple-endpoint datasets")
+    if read_registry("main/main.py", "REGRESSION_DATASETS") != regression:
+        fail("Training and preprocessing disagree on regression datasets")
+    if set(read_registry("main/main_multitask.py", "DATASET_SPECS")) != classification:
+        fail("Classification dataset specifications differ from preprocessing")
+
+    readme = (ROOT / "README.md").read_text(encoding="utf-8")
+    for task, expected in (("Classification", classification), ("Regression", regression)):
+        rows = re.findall(rf"^\|\s*{task}\s*\|([^|]+)\|", readme, re.MULTILINE)
+        names = [d.strip().lower() for row in rows for d in re.split(r",|<br\s*/?>", row)]
+        if sorted(names) != sorted(expected):
+            fail(f"README {task} datasets differ from the training inputs")
+    print("[OK] Dataset lists agree across the README, data scripts, splits and training.")
+
+
 def check_partitions() -> None:
     splits = json.loads((ROOT / "configs/scaffold_splits.json").read_text(encoding="utf-8"))
     expected = {"bace": 1513, "bbbp": 2039, "clintox": 1477, "tox21": 7831,
@@ -74,6 +116,7 @@ def check_partitions() -> None:
                 "lipophilicity": 4200}
     if set(splits) != set(expected):
         fail("Expected the nine fixed scaffold partitions")
+    check_datasets(splits)
     for dataset, count in expected.items():
         spec = splits[dataset]
         parts = [spec[part] for part in ("train", "valid", "test")]
@@ -96,8 +139,10 @@ def main() -> int:
             parsed = yaml.safe_load(handle)
         if not isinstance(parsed, dict) or "model_args" not in parsed:
             fail(f"Invalid paper config: {name}")
-        if parsed["data"].get("split_protocol") != "scage_official_scaffold_v1":
+        if parsed["data"].get("split_protocol") != "fixed_scaffold_v1":
             fail(f"Expected fixed scaffold indices in {name}")
+        if parsed.get("data_root") != "data/aligned" or parsed["data"].get("split_strategy") != "scaffold":
+            fail(f"Expected aligned features and a scaffold split in {name}")
         if not parsed["model_args"].get("enable_learnable_layer_aggregation"):
             fail(f"Missing learned layer weights in {name}")
         readout = parsed.get("readout", {})

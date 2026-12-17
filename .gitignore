@@ -24,7 +24,7 @@ env/
 data/*.csv
 data/*.sdf
 data/processed_*/
-data/scage_official/
+data/aligned/
 processed_*/
 *.json.partial
 

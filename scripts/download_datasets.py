@@ -1,9 +1,5 @@
 #!/usr/bin/env python
-"""
-Automatic dataset download script
-
-Supports automatic downloading of standard molecular datasets from MoleculeNet
-"""
+"""Download or verify raw CSV files for the bundled dataset splits."""
 
 import os
 import gzip
@@ -25,12 +21,6 @@ DATASETS = {
         "description": "Blood-brain barrier penetration (2,039 molecules) - Classification",
         "task_type": "classification"
     },
-    "hiv": {
-        "url": "https://deepchemdata.s3.us-west-1.amazonaws.com/datasets/HIV.csv",
-        "filename": "hiv.csv", 
-        "description": "HIV replication inhibition (41,127 molecules) - Classification",
-        "task_type": "classification"
-    },
     "clintox": {
         "url": "https://deepchemdata.s3.us-west-1.amazonaws.com/datasets/clintox.csv.gz",
         "filename": "clintox.csv",
@@ -41,12 +31,6 @@ DATASETS = {
         "url": "https://deepchemdata.s3.us-west-1.amazonaws.com/datasets/tox21.csv.gz",
         "filename": "tox21.csv",
         "description": "Toxicity across 12 endpoints (7,831 molecules) - Multi-label Classification",
-        "task_type": "classification"
-    },
-    "muv": {
-        "url": "https://deepchemdata.s3.us-west-1.amazonaws.com/datasets/muv.csv",
-        "filename": "muv.csv",
-        "description": "Maximum unbiased validation (93,087 molecules) - Classification",
         "task_type": "classification"
     },
     "sider": {
@@ -64,7 +48,7 @@ DATASETS = {
     "esol": {
         "url": "https://deepchemdata.s3.us-west-1.amazonaws.com/datasets/delaney-processed.csv",
         "filename": "esol.csv",
-        "description": "ESOL aqueous solubility (1,128 molecules) - Regression",
+        "description": "ESOL aqueous solubility (1,128 source rows, 916 in the fixed split) - Regression",
         "task_type": "regression"
     },
     "freesolv": {
@@ -137,34 +121,16 @@ def verify_datasets(root_dir: str, datasets: list) -> dict:
 
 def main():
     parser = argparse.ArgumentParser(
-        description="Download molecular datasets supported by MolGRAFT",
+        description=__doc__,
         formatter_class=argparse.RawDescriptionHelpFormatter,
-        epilog="""
-Supported datasets:
-  Classification Tasks:
-    bace     - BACE-1 inhibitors (1,513 molecules)
-    bbbp     - Blood-brain barrier penetration (2,039 molecules) 
-    hiv      - HIV replication inhibition (41,127 molecules)
-    clintox  - Clinical trial toxicity (1,477 processed molecules)
-    tox21    - Toxicity across 12 endpoints (7,831 molecules)
-    muv      - Maximum unbiased validation (93,087 molecules)
-    sider    - Side effect resource (1,427 molecules)
-    toxcast  - Toxicity forecaster (8,576 processed molecules)
-  
-  Regression Tasks:
-    esol          - Aqueous solubility (1,128 molecules)
-    freesolv      - Hydration free energy (642 molecules) 
-    lipophilicity - Octanol-water distribution coefficient (4,200 molecules)
-
-Examples:
-  python scripts/download_datasets.py                    # Download all datasets
-  python scripts/download_datasets.py --datasets bace esol   # Download classification and regression datasets
-  python scripts/download_datasets.py --verify          # Only verify downloaded files
-        """
+        epilog="""Examples:
+  python scripts/download_datasets.py --output-dir data
+  python scripts/download_datasets.py --datasets bace esol --output-dir data
+  python scripts/download_datasets.py --verify --datasets bace --output-dir data""",
     )
-    
+
     parser.add_argument(
-        "--datasets", 
+        "--datasets",
         nargs="+", 
         choices=list(DATASETS.keys()),
         default=list(DATASETS.keys()),

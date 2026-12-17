@@ -1,4 +1,4 @@
-"""Apply the nine released scaffold partitions to locally generated MolGRAFT features."""
+"""Align graph and text features with the fixed scaffold splits."""
 
 import argparse
 import csv
@@ -13,10 +13,9 @@ from rdkit import Chem
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-from data_processing.scaffold_split import achiral_scaffold, resolve_smiles
+from data_processing.scaffold_split import FIXED_SCAFFOLD, achiral_scaffold, resolve_smiles
 
 SPLITS = ROOT / "configs" / "scaffold_splits.json"
-PROTOCOL = "scage_official_scaffold_v1"
 
 
 @torch.inference_mode()
@@ -59,7 +58,7 @@ def prepare(dataset, spec, source_root, output_root, token_encoder=None):
     if text.ndim != 2 or not torch.isfinite(text).all() or (text == 0).all(dim=1).any():
         raise ValueError(f"{dataset}: incomplete sentence embedding cache")
 
-    # The released ESOL cohort is a reordered subset of the cleaned inputs.
+    # The ESOL evaluation set is a reordered subset of the cleaned inputs.
     order = spec.get("source_order", list(range(len(graphs))))
     smiles, ids = resolve_smiles(graphs, dataset, source, {})
     if ids != list(range(len(graphs))) or len(set(order)) != len(order):
@@ -88,7 +87,7 @@ def prepare(dataset, spec, source_root, output_root, token_encoder=None):
         graph.graph_id = torch.tensor(i, dtype=torch.long)
         graph.smiles = smiles[i]
         graph.y = torch.from_numpy(labels[i]).clone().view_as(graph.y)
-    meta = dict(strategy="scaffold", protocol=PROTOCOL, requested_seed=42, split_seed_used=False,
+    meta = dict(strategy="scaffold", protocol=FIXED_SCAFFOLD, requested_seed=42, split_seed_used=False,
                 membership_sha256=digest, sizes={key: len(part) for key, part in parts.items()},
                 labels_sha256=spec["labels_sha256"], official_indices_sha256=spec["official_indices_sha256"])
     dest.mkdir(parents=True, exist_ok=True)
@@ -96,11 +95,11 @@ def prepare(dataset, spec, source_root, output_root, token_encoder=None):
     torch.save(text[order], dest / text_file)
     with (dest / f"{dataset}_cleaned_for_text.csv").open("w", encoding="utf-8", newline="") as f:
         csv.writer(f).writerows([["smiles"], *[[s] for s in smiles]])
-    with (dest / "official_split.csv").open("w", encoding="utf-8", newline="") as f:
+    with (dest / "split.csv").open("w", encoding="utf-8", newline="") as f:
         writer = csv.DictWriter(f, fieldnames=list(rows[0]))
         writer.writeheader()
         writer.writerows(rows)
-    (dest / "official_split.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
+    (dest / "split.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
     if token_encoder:
         prepare_tokens(source, dest, dataset, order, text, digest, token_encoder)
     print(f"[OK] {dataset} {meta['sizes']}  {digest}", flush=True)
@@ -111,7 +110,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--datasets", nargs="+", choices=list(specs), required=True)
     parser.add_argument("--source-root", type=Path, default=ROOT / "data")
-    parser.add_argument("--output-root", type=Path, default=ROOT / "data" / "scage_official")
+    parser.add_argument("--output-root", type=Path, default=ROOT / "data" / "aligned")
     parser.add_argument("--with-tokens", action="store_true", help="Also prepare the cross-attention control")
     parser.add_argument("--scibert-path", default="allenai/scibert_scivocab_uncased")
     args = parser.parse_args()

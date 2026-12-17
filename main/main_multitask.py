@@ -50,10 +50,8 @@ DESCRIPTOR_AUX_NAMES = [
 DATASET_SPECS: Dict[str, Dict[str, Any]] = {
     "bace": {"task": "classification", "num_classes": 2},
     "bbbp": {"task": "classification", "num_classes": 2},
-    "hiv": {"task": "classification", "num_classes": 2},
     "clintox": {"task": "multilabel_classification", "num_tasks": 2},
     "tox21": {"task": "multilabel_classification", "num_tasks": 12},
-    "muv": {"task": "multilabel_classification", "num_tasks": 17},
     "sider": {"task": "multilabel_classification", "num_tasks": 27},
     "toxcast": {"task": "multilabel_classification", "num_tasks": 617},
 }
@@ -346,7 +344,7 @@ def _compute_multitask_label_stats(train_loader, num_tasks: int) -> Tuple[torch.
 
 def _compute_multitask_pos_weight(train_loader, num_tasks: int, device: torch.device, cap: float = 20.0) -> torch.Tensor:
     pos, neg = _compute_multitask_label_stats(train_loader, num_tasks)
-    # Smooth to avoid exploding weights for ultra-rare MUV tasks.
+    # Smooth to avoid exploding weights for rare positive labels.
     weights = (neg + 1.0) / (pos + 1.0)
     weights = torch.clamp(weights, min=1.0, max=float(cap))
     return weights.float().to(device)
@@ -526,7 +524,7 @@ def _build_descriptor_fusion_features(dataset: str, train_loader, cfg: Dict[str,
 def _compute_pairwise_auc_loss(logits: torch.Tensor, labels: torch.Tensor) -> torch.Tensor:
     """Batch-local pairwise ranking loss for sparse multilabel ROC-AUC.
 
-    MUV has only a few positives per task. BCE learns calibration, while this
+    Binary cross entropy learns calibration, while this
     term directly encourages positive examples to rank above negatives whenever
     both are present in a batch.
     """
@@ -931,7 +929,7 @@ def _run_once(common: Dict[str, Any], run_idx: int, seed: int, runs: int) -> Dic
 
     spec = DATASET_SPECS.get(dataset, None)
     if spec is None:
-        raise ValueError(f"Unknown dataset '{dataset}'. Please add it to DATASET_SPECS in main.py.")
+        raise ValueError(f"Unknown classification dataset '{dataset}'. Choose from {list(DATASET_SPECS)}.")
 
     task_type = spec["task"]
     if task_type == "multilabel_classification":
@@ -941,10 +939,8 @@ def _run_once(common: Dict[str, Any], run_idx: int, seed: int, runs: int) -> Dic
         output_dim = int(spec.get("num_classes", 2))
         model_task_type = "classification"
 
-    # For large multi-task benchmarks (e.g., ToxCast 617 tasks), computing full ROC-AUC every epoch is very slow.
-    # Multi version typically evaluates AUC less frequently. Default: every 10 epochs when output_dim > 100.
-    val_auc_interval = 1  # Force compute ROC-AUC every epoch (user request)
-
+    # Use validation ROC-AUC for checkpoint selection every epoch.
+    val_auc_interval = 1
 
     # Prototype merging can cause a long stall around epoch 10 on large-task datasets.
     # We only run merging when merge_epoch is explicitly provided (otherwise: never merge).

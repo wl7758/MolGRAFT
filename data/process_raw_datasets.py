@@ -1,16 +1,5 @@
 # -*- coding: utf-8 -*-
-"""
-process_raw_datasets.py (patched)
-
-Goal: preserve the established multitask preprocessing behavior
-(tox21/sider/toxcast/muv/clintox), while keeping your SciBERT text pipeline
-(SMILES -> SDF -> DeepSeek -> SciBERT) unchanged.
-
-Key fixes vs your current error:
-- Never access cfg["label_col"] for multitask datasets (avoids KeyError 'label_col')
-- Prefer canonical MoleculeNet task column lists when available (paper/multi logic)
-- Robust fallback: if canonical columns are missing in your CSV, auto-detect task columns
-- Keep graphs/text aligned to SDF-kept indices for SciBERT pipeline
+"""Prepare molecular graphs and aligned text features from the raw CSV files.
 
 Outputs (per dataset):
 - processed_{dataset}/{dataset}_full_graphs_{graph_feat_type}.pt
@@ -53,7 +42,6 @@ DATASET_CONFIGS: Dict[str, Dict] = {
     # stores the raw CSV files and where processed_<dataset>/ is created.
     "bace": {"file": "bace.csv", "smiles_col": "mol", "label_col": "Class", "task_type": "classification"},
     "bbbp": {"file": "BBBP.csv", "smiles_col": "smiles", "label_col": "p_np", "task_type": "classification"},
-    "hiv": {"file": "hiv.csv", "smiles_col": "smiles", "label_col": "HIV_active", "task_type": "classification"},
     "esol": {"file": "esol.csv", "smiles_col": "smiles", "label_col": "measured log solubility in mols per litre", "task_type": "regression"},
     "freesolv": {"file": "freesolv.csv", "smiles_col": "smiles", "label_col": "expt", "task_type": "regression"},
     "lipophilicity": {"file": "lipophilicity.csv", "smiles_col": "smiles", "label_col": "exp", "task_type": "regression"},
@@ -62,7 +50,6 @@ DATASET_CONFIGS: Dict[str, Dict] = {
     "tox21": {"file": "tox21.csv", "smiles_col": "smiles", "task_type": "multitask", "label_cols": "CANONICAL"},
     "sider": {"file": "sider.csv", "smiles_col": "smiles", "task_type": "multitask", "label_cols": "CANONICAL"},
     "toxcast": {"file": "toxcast.csv", "smiles_col": "smiles", "task_type": "multitask", "label_cols": "AUTO_ALL_EXCEPT_SMILES"},
-    "muv": {"file": "muv.csv", "smiles_col": "smiles", "task_type": "multitask", "label_cols": "CANONICAL"},
     "clintox": {"file": "clintox.csv", "smiles_col": "smiles", "task_type": "multitask", "label_cols": "CANONICAL"},
 }
 
@@ -84,12 +71,6 @@ SIDER_TASKS = [
     "Respiratory, thoracic and mediastinal disorders","Psychiatric disorders","Renal and urinary disorders",
     "Pregnancy, puerperium and perinatal conditions","Ear and labyrinth disorders","Cardiac disorders",
     "Nervous system disorders","Injury, poisoning and procedural complications"
-]
-
-# MUV tasks (17) in MoleculeNet are usually named like "MUV-466", ...
-MUV_TASKS = [
-    "MUV-466","MUV-548","MUV-600","MUV-644","MUV-652","MUV-689","MUV-692","MUV-712","MUV-713",
-    "MUV-733","MUV-737","MUV-810","MUV-832","MUV-846","MUV-852","MUV-858","MUV-859"
 ]
 
 # ----------------------- helpers -----------------------
@@ -195,9 +176,6 @@ def _pick_canonical_cols(df: pd.DataFrame, dataset_name: str) -> List[str]:
     if dataset_name == "sider":
         cand = [c for c in SIDER_TASKS if c in cols]
         # some sider CSVs use shorter codes; if intersection too small, fallback later
-        return cand
-    if dataset_name == "muv":
-        cand = [c for c in MUV_TASKS if c in cols]
         return cand
     return []
 
@@ -847,7 +825,7 @@ def process_dataset(dataset_name: str, model_type: str, *, text_opts: Optional[D
     df = pd.read_csv(file_path)
     print(f"✓ Dataset loaded successfully: {len(df)} samples")
 
-    # Match the released cohort before paying for descriptions. The extra
+    # Match the fixed split before paying for descriptions. The extra
     # rows in the raw ClinTox and ToxCast files are absent from the split.
     reference = Path(__file__).resolve().parents[1] / "configs" / "scaffold_splits.json"
     spec = json.loads(reference.read_text(encoding="utf-8")).get(dataset_name, {})
@@ -1021,7 +999,7 @@ def process_dataset(dataset_name: str, model_type: str, *, text_opts: Optional[D
 
 def main():
     parser = argparse.ArgumentParser(description="Process raw dataset and generate graph/text embeddings")
-    parser.add_argument("--dataset", type=str, required=True, help=f"Dataset name: {list(DATASET_CONFIGS.keys())}")
+    parser.add_argument("--dataset", type=str.lower, choices=list(DATASET_CONFIGS), required=True)
     parser.add_argument(
         "--model",
         type=str,

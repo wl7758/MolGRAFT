@@ -43,7 +43,7 @@ def _filter_kwargs(func, kwargs: dict):
 
 
 
-MULTITASK_DATASETS = {"clintox", "sider", "tox21", "toxcast", "muv"}
+MULTITASK_DATASETS = {"clintox", "tox21", "sider", "toxcast"}
 
 REGRESSION_DATASETS = {'esol', 'freesolv', 'lipophilicity'}
 

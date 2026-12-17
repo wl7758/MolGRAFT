@@ -4,24 +4,23 @@ MolGRAFT predicts molecular properties from molecular graphs and descriptions ge
 
 ![MolGRAFT model workflow](assets/model_workflow.png)
 
-## Supported tasks
+## Supported datasets
 
-| Setting | Datasets | Metric | Main config |
+| Task | Datasets | Metric | Main config |
 |---|---|---|---|
-| Single-task classification | BACE, BBBP | ROC-AUC | `configs/config_classification.yaml` |
-| Multitask classification | ClinTox, SIDER, Tox21, ToxCast | Macro ROC-AUC over valid tasks | `configs/config_multitask_full_aux03.yaml` |
-| Regression | ESOL, FreeSolv, Lipophilicity | RMSE (MAE also logged) | `configs/config_regression_best.yaml` |
+| Classification | BACE, BBBP<br>ClinTox, Tox21, SIDER, ToxCast | ROC-AUC | [`configs/config_classification.yaml`](configs/config_classification.yaml)<br>[`configs/config_multitask_full_aux03.yaml`](configs/config_multitask_full_aux03.yaml) |
+| Regression | ESOL, FreeSolv, Lipophilicity | RMSE | [`configs/config_regression_best.yaml`](configs/config_regression_best.yaml) |
 
-All five runs use the same [SCAGE scaffold partitions](https://github.com/KazeDog/SCAGE/tree/82bcbb4647e31bf0d413a317e69a2526df75ce01/data/mpp/split/scaffold) for the nine benchmarks. The training, validation and test sets contain approximately 80%, 10% and 10% of each cohort.
+Each dataset uses a [fixed scaffold split](configs/scaffold_splits.json) with approximately 80% of molecules for training, 10% for validation and 10% for testing.
 
 ## What is included
 
 ```text
-configs/                  Task configurations and fixed scaffold indices
+configs/                  Training configurations and fixed scaffold indices
 core/engine/              Training and evaluation utilities
 data/                     Dataset and text/graph preprocessing
 data_processing/          Runtime data loaders and split logic
-main/                     Single-task and multitask entry points
+main/                     Classification and regression entry points
 models/                   MolGRAFT encoders, prediction heads and structural correction
 scripts/                  Environment setup, data preparation and repository checks
 requirements-tested.txt   Dependency versions verified by the end-to-end release check
@@ -49,7 +48,7 @@ The reported experiments used a checkpoint of 18,149,433 bytes with the followin
 35E293C53F9FD78BE91A1D16DE39DD3EBF9BE2BD4C3625D2EB918A55F8925971
 ```
 
-The three supplied task configurations already point to this path. If the official download has a different filename, rename it to `zinc-gnn_best.pt`.
+The supplied configurations already point to this path. If the official download has a different filename, rename it to `zinc-gnn_best.pt`.
 
 ### 2. Create the Python environment
 
@@ -100,13 +99,13 @@ python -c "import torch, torch_geometric; print('torch:', torch.__version__); pr
 python scripts/verify_repository.py
 ```
 
-Run this check before generating data. It checks the source files, task settings, split indices and Python syntax, flags generated files and verifies the external checkpoint when present.
+Run this check before generating data. It checks the source files, dataset lists, split indices and Python syntax, flags generated files and verifies the external checkpoint when present.
 
 ### 4. Prepare one dataset
 
 The training commands require processed graph tensors and text embeddings. A fresh clone does **not** contain these generated files.
 
-Download BACE into `data/`.
+The example below uses BACE. To prepare another dataset, replace `bace` with its lowercase name in the download, preprocessing and split commands.
 
 ```bash
 python -X utf8 scripts/download_datasets.py --datasets bace --output-dir data
@@ -124,7 +123,7 @@ python -X utf8 process_raw_datasets.py `
   --dataset bace `
   --model scibert --scibert_path allenai/scibert_scivocab_uncased
 Pop-Location
-python -X utf8 scripts/prepare_scage_official.py --datasets bace
+python -X utf8 scripts/prepare_splits.py --datasets bace
 ```
 
 **Bash**
@@ -136,10 +135,10 @@ python process_raw_datasets.py \
   --dataset bace \
   --model scibert --scibert_path allenai/scibert_scivocab_uncased
 cd ..
-python scripts/prepare_scage_official.py --datasets bace
+python scripts/prepare_splits.py --datasets bace
 ```
 
-Run `process_raw_datasets.py` from inside `data/`. The BACE files should follow this layout.
+Run `process_raw_datasets.py` inside `data/` and `scripts/prepare_splits.py` from the repository root. If you already have matching graph and text tensors in `data/processed_bace/`, run only the split command. It reads local files without calling the text service. The resulting BACE directory layout is shown below.
 
 ```text
 data/
@@ -149,17 +148,17 @@ data/
     bace_deepseek_text.json
     bace_full_graphs_molmcl_super_rich.pt
     bace_full_text_embeddings_scibert.pt
-  scage_official/processed_bace/
+  aligned/processed_bace/
     bace_cleaned_for_text.csv
     bace_full_graphs_molmcl_super_rich.pt
     bace_full_text_embeddings_scibert.pt
-    official_split.csv
-    official_split.json
+    split.csv
+    split.json
 ```
 
-The preparation script checks graph IDs, labels, missing-value masks and molecular identities against the [fixed partitions](configs/scaffold_splits.json). It reorders the graph and text rows together. The processed cohorts contain 1,477 molecules for ClinTox, 8,576 for ToxCast and 916 of the 1,128 source rows for ESOL. Tox21 preprocessing normalizes explicit hydrogens on aluminum in eight records.
+The split command checks graph IDs, labels, missing values and molecule identities. It reorders the graph and text rows together. The fixed splits contain 1,477 molecules for ClinTox, 8,576 for ToxCast and 916 of the 1,128 source rows for ESOL. Tox21 preprocessing normalizes explicit hydrogens on aluminum in eight records.
 
-Repeat these steps for each dataset you plan to run. The pipeline supports **executable reproduction**. Generated descriptions can change as the external service evolves. Exact comparisons require the original descriptions or matching cached embeddings.
+Prepare each dataset before training. Generated descriptions can change as the external service evolves. Exact comparisons require the original descriptions or matching cached embeddings.
 
 ### 5. Run a one-epoch smoke test
 
@@ -178,14 +177,23 @@ PowerShell accepts the same command on one line, or with backticks instead of ba
 
 ## Full experiments
 
-### Single-task classification
+### Classification
+
+BACE and BBBP have one binary endpoint per molecule.
 
 ```bash
 python -u main/main.py --config_file configs/config_classification.yaml --dataset bace --text_model scibert --base_seed 2025 --num_runs 5
 python -u main/main.py --config_file configs/config_classification.yaml --dataset bbbp --text_model scibert --base_seed 2025 --num_runs 5
 ```
 
-The single-task loss weights for prediction, alignment and prototype contrast are `0.9/0.9/0.9`. After five prediction-only epochs, the auxiliary weights increase over 20 epochs. The multitask weights are `0.9/0.3/0.3`. Regression uses `1.0/0.05/0.05` with 30 prediction-only epochs and a 20-epoch warmup.
+ClinTox, Tox21, SIDER and ToxCast have multiple binary endpoints. The reported ROC-AUC is the mean over endpoints with both positive and negative labels in the evaluated split.
+
+```bash
+python -u main/main_multitask.py --config_file configs/config_multitask_full_aux03.yaml --dataset clintox --text_model scibert --seed 2025 --runs 5
+python -u main/main_multitask.py --config_file configs/config_multitask_full_aux03.yaml --dataset tox21   --text_model scibert --seed 2025 --runs 5
+python -u main/main_multitask.py --config_file configs/config_multitask_full_aux03.yaml --dataset sider   --text_model scibert --seed 2025 --runs 5
+python -u main/main_multitask.py --config_file configs/config_multitask_full_aux03.yaml --dataset toxcast --text_model scibert --seed 2025 --runs 5
+```
 
 ### Regression
 
@@ -195,20 +203,11 @@ python -u main/main.py --config_file configs/config_regression_best.yaml --datas
 python -u main/main.py --config_file configs/config_regression_best.yaml --dataset lipophilicity --text_model scibert --base_seed 2025 --num_runs 5
 ```
 
-### Multitask classification
-
-```bash
-python -u main/main_multitask.py --config_file configs/config_multitask_full_aux03.yaml --dataset clintox --text_model scibert --seed 2025 --runs 5
-python -u main/main_multitask.py --config_file configs/config_multitask_full_aux03.yaml --dataset sider   --text_model scibert --seed 2025 --runs 5
-python -u main/main_multitask.py --config_file configs/config_multitask_full_aux03.yaml --dataset tox21   --text_model scibert --seed 2025 --runs 5
-python -u main/main_multitask.py --config_file configs/config_multitask_full_aux03.yaml --dataset toxcast --text_model scibert --seed 2025 --runs 5
-```
-
-The commands report means and sample standard deviations over five runs with seeds 2025–2029. Best-validation checkpoints are saved under `runs/`, which is ignored by Git.
+The commands report means and sample standard deviations across five runs. The checkpoint with the highest validation ROC-AUC or lowest validation RMSE is saved under `runs/` and evaluated once on the test set.
 
 ## Ablations
 
-Both training entry points accept the four ablation modes below. For `cross_attention`, first add the frozen SciBERT token states from the same descriptions with `--with-tokens`. This step reuses the cached text and makes no DeepSeek requests.
+The following commands run the four ablations on BACE. For `cross_attention`, first add the frozen SciBERT token states from the same descriptions with `--with-tokens`. This step reuses the cached text and makes no DeepSeek requests.
 
 ```bash
 # Graph only
@@ -218,7 +217,7 @@ python main/main.py --config_file configs/config_classification.yaml --dataset b
 python main/main.py --config_file configs/config_classification.yaml --dataset bace --text_model scibert --ablation_mode text_only
 
 # Cross attention between atoms and text tokens
-python scripts/prepare_scage_official.py --datasets bace --with-tokens
+python scripts/prepare_splits.py --datasets bace --with-tokens
 python main/main.py --config_file configs/config_classification.yaml --dataset bace --text_model scibert --ablation_mode cross_attention
 
 # Without semantic prototypes and structural correction
@@ -229,9 +228,9 @@ The graph-only and text-only runs disable prototype losses and structural correc
 
 ## Common problems
 
-### `Missing processed files in .../data/processed_<dataset>`
+### Missing graph, text or split files
 
-Complete both preprocessing commands in step 4. The training configurations read the aligned tensors and split files from `data/scage_official/processed_<dataset>/`. If verification fails, check the input version and row order before regenerating the caches.
+The training scripts read `data/aligned/processed_<dataset>/`. If you only have the original tensors under `data/processed_<dataset>/`, run the split command in step 4. If verification fails, check that the CSV, graph tensors and text embeddings contain the same molecules in the same order.
 
 ### `Missing DEEPSEEK_API_KEY`
 
@@ -255,10 +254,10 @@ Download the GIN checkpoint from the upstream checkpoint source, save it as `che
 
 ## Reproducibility notes
 
-- The [task configurations](configs/) use MolMCL (GIN), SciBERT, four interaction layers, two rounds per layer and learnable softmax weights over layer predictions.
-- AdamW starts at a learning rate of `8e-5` with weight decay `1e-4`, cosine annealing, batch size 256 and 100 epochs. Single-task and regression training drop the last incomplete batch. Multitask training keeps it.
-- The fixed scaffold indices determine membership. The legacy `split_seed` field has no effect on these indices.
+- The [training configurations](configs/) use MolMCL (GIN), SciBERT, four interaction layers, two rounds per layer and learnable softmax weights over layer predictions.
+- AdamW starts at a learning rate of `8e-5` with weight decay `1e-4`, cosine annealing, batch size 256 and 100 epochs. Training drops the last incomplete batch for BACE, BBBP and the regression datasets. It keeps that batch for the other classification datasets.
+- All runs use the same split for each dataset. The training seed does not change split membership.
 - The atom readout scale is 0.375. The [structural correction](models/structural_prototype.py) selects 96 training templates using 25% Morgan fingerprint similarity and 75% descriptor similarity. It fits ridge coefficients with penalty 2.0 to training residuals each epoch and applies a gain of 2.0 during evaluation.
-- The highest validation ROC-AUC or lowest validation RMSE selects the checkpoint for a single test evaluation. Multiply classification scores on the 0–1 scale by 100 for the paper tables.
-- Multitask labels of `-1` are missing. Macro ROC-AUC averages tasks with both classes observed in the evaluated partition.
+- Each configuration weights prediction, alignment and prototype contrast differently. The weights are `0.9/0.9/0.9` for BACE and BBBP, `0.9/0.3/0.3` for the other classification datasets and `1.0/0.05/0.05` for regression. BACE and BBBP use five prediction-only epochs and regression uses 30, followed by a 20-epoch warmup for the auxiliary losses.
+- Missing endpoint labels are stored as `-1` and excluded from ROC-AUC. Multiply scores on the 0–1 scale by 100 to express ROC-AUC as a percentage.
 - Regression uses a gated 95-descriptor branch. Training data determine the descriptor and target standardization. Reported RMSE and MAE use the original target units.

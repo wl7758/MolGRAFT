@@ -125,8 +125,8 @@ def _print_reg_stats(name: str, y: np.ndarray):
 def _make_regression_strata(y: np.ndarray, max_bins: int = 10, min_bins: int = 2) -> np.ndarray | None:
     """Create stratification labels for regression by binning targets.
 
-    Paper reports "random stratified split" for regression benchmarks.
-    Since y is continuous, we approximate stratification by quantile bins.
+    This optional runtime split uses quantile bins for continuous targets.
+    Configurations with fixed scaffold indices do not use these strata.
 
     We try decreasing number of bins until sklearn's stratified split is feasible.
     Returns integer labels in [0, n_bins-1] or None if binning fails.

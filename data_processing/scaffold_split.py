@@ -1,6 +1,6 @@
-"""Deterministic, label-independent Bemis--Murcko splitting (80/10/10).
+"""Load verified scaffold partitions or generate a local Bemis--Murcko split.
 
-Groups are sorted by (size, first input index), descending, as in the
+For a locally generated split, groups are sorted by (size, first input index), descending, as in the
 Hu et al. molecular pretraining split. Empty scaffolds form ONE group.
 The split seed intentionally has no effect on this deterministic algorithm.
 """
@@ -13,19 +13,21 @@ import numpy as np
 from rdkit import Chem, rdBase
 from rdkit.Chem.Scaffolds import MurckoScaffold
 
+FIXED_SCAFFOLD = 'fixed_scaffold_v1'
+
 
 def split_options(config):
     cfg = config or {}
     data = cfg.get('data', {}) or {}
     strategy = str(data.get('split_strategy', cfg.get('split_strategy', 'scaffold'))).lower().strip()
     protocol = data.get('split_protocol', 'own')
-    if protocol not in {'own', 'scage_official_scaffold_v1'}:
+    if protocol not in {'own', FIXED_SCAFFOLD}:
         raise ValueError(f'Unknown split_protocol: {protocol!r}')
     allowed = {'scaffold', 'random', 'auto', 'stratified', 'multilabel_iterative', 'iterative_multilabel', 'random_split', 'shuffle', 'multilabel_proxy'}
     if strategy not in allowed:
         raise ValueError(f'Unknown split_strategy: {strategy!r}')
-    if data.get('split_protocol') == 'scage_official_scaffold_v1' and strategy != 'scaffold':
-        raise ValueError('SCAGE Table 1 protocol requires its released scaffold indices')
+    if protocol == FIXED_SCAFFOLD and strategy != 'scaffold':
+        raise ValueError('Fixed partitions require split_strategy=scaffold')
     return strategy, int(data.get('split_seed', cfg.get('split_seed', 42)))
 
 
@@ -109,10 +111,10 @@ def scaffold_indices(smiles):
 
 def split_and_record(graphs, dataset, processed_dir, config):
     protocol = (config.get('data', {}) or {}).get('split_protocol', 'own')
-    if protocol == 'scage_official_scaffold_v1':
-        frozen = Path(processed_dir) / 'official_split.json'
+    if protocol == FIXED_SCAFFOLD:
+        frozen = Path(processed_dir) / 'split.json'
         if not frozen.exists():
-            raise FileNotFoundError(f'SCAGE official data must be prepared first: {frozen}')
+            raise FileNotFoundError(f'Missing {frozen}. Run scripts/prepare_splits.py --datasets {dataset} first.')
         return load_existing_partition(graphs, dataset, processed_dir, config, frozen)
     if protocol != 'own':
         raise ValueError(f'Unknown split_protocol: {protocol}')
@@ -141,11 +143,11 @@ def load_existing_partition(graphs, dataset, processed_dir, config, manifest):
         row['input_index'] = int(row['input_index'])
         row['graph_id'] = int(row['graph_id'])
     digest = hashlib.sha256(json.dumps(rows, sort_keys=True, ensure_ascii=False).encode('utf-8')).hexdigest()
-    if expected_protocol == 'scage_official_scaffold_v1':
+    if expected_protocol == FIXED_SCAFFOLD:
         spec = Path(__file__).resolve().parents[1] / 'configs' / 'scaffold_splits.json'
         frozen = json.loads(spec.read_text(encoding='utf-8'))[dataset]
         if digest != frozen['membership_sha256']:
-            raise ValueError(f'Split membership differs from the released partition for {dataset}')
+            raise ValueError(f'Split membership differs from the fixed partition for {dataset}')
     if digest != metadata['membership_sha256']:
         raise ValueError('Existing split membership hash mismatch')
     if sorted(r['input_index'] for r in rows) != list(range(len(graphs))):

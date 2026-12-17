@@ -1,6 +1,4 @@
-# Unified full multitask classification config.
-# The structural correction uses the same training-only settings for all four datasets.
-# Use --dataset to switch datasets; use --text_model only when the embedding file exists.
+# Classification with multiple binary endpoints on ClinTox, Tox21, SIDER and ToxCast.
 task_type: multitask
 text_model_type: scibert
 
@@ -16,9 +14,9 @@ prediction_loss_weight: 0.9
 alignment_loss_weight: 0.3
 contrastive_loss_weight: 0.3
 
-data_root: data/scage_official
+data_root: data/aligned
 data:
-  split_protocol: scage_official_scaffold_v1
+  split_protocol: fixed_scaffold_v1
   split_strategy: scaffold
   split_seed: 42
   val_ratio: 0.1
