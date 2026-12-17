@@ -27,6 +27,8 @@ PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), os.pardir
 if PROJECT_ROOT not in sys.path:
     sys.path.insert(0, PROJECT_ROOT)
 
+from models.readout import VARIANTS, configure_variant
+
 def _filter_kwargs(func, kwargs: dict):
     """Filter kwargs to only those accepted by `func` (signature-safe across forks)."""
     try:
@@ -60,6 +62,8 @@ def set_seed(seed: int) -> None:
     torch.cuda.manual_seed_all(seed)
     torch.backends.cudnn.deterministic = True
     torch.backends.cudnn.benchmark = False
+    torch.backends.cuda.matmul.allow_tf32 = False
+    torch.backends.cudnn.allow_tf32 = False
 
 
 def _read_yaml(path: str) -> dict:
@@ -220,15 +224,8 @@ def _batch_graph_ids(batch):
 
 
 def _collect_loader_graph_ids(loader) -> list[int]:
-    ids = []
-    try:
-        for batch in loader:
-            batch_ids = _batch_graph_ids(batch)
-            if batch_ids is not None:
-                ids.extend([int(x) for x in batch_ids.detach().cpu().view(-1).tolist()])
-    except Exception:
-        return []
-    return ids
+    from core.audit import complete_graph_ids
+    return complete_graph_ids(loader)
 
 
 def _descriptor_aux_requested(cfg: dict) -> bool:
@@ -255,8 +252,7 @@ def _build_descriptor_aux_targets(dataset: str, train_loader, cfg: dict):
         from rdkit.Chem import Descriptors, rdMolDescriptors
         from rdkit.Chem import rdFingerprintGenerator
     except Exception as exc:
-        print(f"[WARN] Descriptor/fingerprint features disabled: RDKit import failed: {exc}")
-        return None
+        raise RuntimeError('Requested descriptors require RDKit') from exc
 
     import csv
 
@@ -326,15 +322,13 @@ def _build_descriptor_aux_targets(dataset: str, train_loader, cfg: dict):
     data_root = os.path.abspath(os.path.join(PROJECT_ROOT, data_root)) if not os.path.isabs(str(data_root)) else str(data_root)
     csv_path = os.path.join(data_root, f"processed_{dataset}", f"{dataset}_cleaned_for_text.csv")
     if not os.path.exists(csv_path):
-        print(f"[WARN] Descriptor/fingerprint features disabled: missing SMILES CSV: {csv_path}")
-        return None
+        raise FileNotFoundError(f'Requested descriptors require SMILES CSV: {csv_path}')
 
     smiles_list = []
     with open(csv_path, "r", encoding="utf-8", newline="") as f:
         reader = csv.DictReader(f)
         if "smiles" not in (reader.fieldnames or []):
-            print(f"[WARN] Descriptor/fingerprint features disabled: no `smiles` column in {csv_path}")
-            return None
+            raise ValueError(f'Missing smiles column: {csv_path}')
         for row in reader:
             smiles_list.append(str(row.get("smiles", "")).strip())
 
@@ -343,9 +337,7 @@ def _build_descriptor_aux_targets(dataset: str, train_loader, cfg: dict):
     for smi in smiles_list:
         mol = Chem.MolFromSmiles(smi) if smi else None
         if mol is None:
-            invalid += 1
-            values.append([0.0] * feature_dim)
-            continue
+            raise ValueError(f'Invalid descriptor SMILES: {smi!r}')
         features = [
             float(Descriptors.MolWt(mol)),
             float(Descriptors.MolLogP(mol)),
@@ -364,18 +356,28 @@ def _build_descriptor_aux_targets(dataset: str, train_loader, cfg: dict):
         for _, fn in fragment_fns:
             try:
                 features.append(float(fn(mol)))
-            except Exception:
-                features.append(0.0)
+            except Exception as exc:
+                raise RuntimeError(f'Descriptor calculation failed for {smi!r}') from exc
         values.append(features)
 
     desc = np.asarray(values, dtype=np.float32)
-    desc = np.nan_to_num(desc, nan=0.0, posinf=0.0, neginf=0.0)
+    if not np.isfinite(desc).all():
+        raise ValueError('Non-finite raw descriptors')
     if include_fragments and fragment_log1p and fragment_end > fragment_start:
         desc[:, fragment_start:fragment_end] = np.log1p(
             np.maximum(desc[:, fragment_start:fragment_end], 0.0)
         )
-    train_ids = [i for i in _collect_loader_graph_ids(train_loader) if 0 <= i < desc.shape[0]]
-    train_desc = desc[train_ids] if train_ids else desc
+    train_ids = _collect_loader_graph_ids(train_loader)
+    if any(i < 0 or i >= desc.shape[0] for i in train_ids):
+        raise ValueError('Training graph_id outside descriptor CSV; refusing normalization')
+    for graph, idx in zip(train_loader.dataset, train_ids):
+        mol = Chem.MolFromSmiles(smiles_list[idx])
+        if mol is None or graph.num_nodes != mol.GetNumAtoms() or graph.edge_index.shape[1] != 2 * mol.GetNumBonds():
+            raise ValueError(f'Descriptor graph/SMILES mismatch at graph_id={idx}')
+        embedded = getattr(graph, 'smiles', None)
+        if isinstance(embedded, str) and Chem.MolToSmiles(Chem.MolFromSmiles(embedded)) != Chem.MolToSmiles(mol):
+            raise ValueError(f'Descriptor SMILES mismatch at graph_id={idx}')
+    train_desc = desc[train_ids]
     dropped_fragments = 0
     if include_fragments and fragment_min_train_count > 0 and fragment_end > fragment_start:
         fragment_counts = (train_desc[:, fragment_start:fragment_end] > 1e-8).sum(axis=0)
@@ -392,6 +394,9 @@ def _build_descriptor_aux_targets(dataset: str, train_loader, cfg: dict):
     desc = (desc - mean) / std
     targets = torch.tensor(desc, dtype=torch.float32)
     cfg["_descriptor_aux_names"] = descriptor_names
+    cfg['_descriptor_scaler'] = {'mean': mean.tolist(), 'std': std.tolist(),
+                                 'names': descriptor_names, 'train_ids': train_ids,
+                                 'smiles_csv': csv_path}
     print(
         f"[INFO] Descriptor/fingerprint features enabled: n={targets.shape[0]}, dim={targets.shape[1]}, "
         f"fingerprint={include_fp}, fp_bits={fp_bits if include_fp else 0}, "
@@ -426,16 +431,6 @@ def _get_task_type(cfg: dict) -> str:
     if task_type is None:
         return "classification"
     return str(task_type).lower()
-
-
-def _get_ablation_mode(cfg: dict) -> str:
-    mode = ((cfg.get("ablation", {}) or {}).get("mode", "full"))
-    if mode is None:
-        mode = 'full'
-    mode = str(mode).lower().strip()
-    if mode not in {'full', 'graph_only', 'text_only'}:
-        return 'full'
-    return mode
 
 
 def _should_forward_to_multitask(dataset: str, cfg: dict) -> bool:
@@ -630,7 +625,7 @@ def run_once(run_idx: int, seed: int, base_cfg: dict, args: argparse.Namespace):
 
     dataset = str(args.dataset).lower()
     task_type = _get_task_type(cfg)
-    ablation_mode = _get_ablation_mode(cfg)
+    ablation_mode = configure_variant(cfg)
     if ablation_mode != 'full':
         print(f"[INFO] Ablation mode: {ablation_mode}")
 
@@ -724,7 +719,7 @@ def run_once(run_idx: int, seed: int, base_cfg: dict, args: argparse.Namespace):
         or extra_dict.get("actual_split_strategy")
         or extra_dict.get("split_strategy_resolved")
         or extra_dict.get("split_strategy")
-        or _display_resolved_split_strategy((cfg.get('data', {}) or {}).get('split_strategy', 'auto'), task_type)
+        or _display_resolved_split_strategy((cfg.get('data', {}) or {}).get('split_strategy', 'scaffold'), task_type)
     )
     print(f"[INFO] Data split strategy (resolved): {resolved_split}")
 
@@ -821,6 +816,9 @@ def run_once(run_idx: int, seed: int, base_cfg: dict, args: argparse.Namespace):
 
     model_args["ablation_mode"] = ablation_mode
     if ablation_mode in {"graph_only", "text_only"}:
+        for flags in (cfg, cfg.setdefault('train', {}), cfg.setdefault('model_args', {}), model_args):
+            flags['enable_descriptor_fusion_branch'] = False
+            flags['enable_descriptor_auxiliary_loss'] = False
         model_args["use_cross_attention"] = False
         model_args["enable_modal_proto_alignment"] = False
         model_args["enable_contrastive_loss"] = False
@@ -853,6 +851,7 @@ def run_once(run_idx: int, seed: int, base_cfg: dict, args: argparse.Namespace):
     cosine_Tmax = int(_cfg_get(cfg, ['train','cosine_Tmax'], ['scheduler','T_max'], ['scheduler','cosine_Tmax'], ['cosine_Tmax'], default=num_epochs, cast=int))
     _imo_kwargs = dict(
         model_class=ProtoGNNDynamicMergingModel,
+        train_loader=train_loader,
         model_args=model_args,
         lr=lr,
         weight_decay=weight_decay,
@@ -863,6 +862,8 @@ def run_once(run_idx: int, seed: int, base_cfg: dict, args: argparse.Namespace):
     )
     _imo_kwargs = _filter_kwargs(init_model_and_optimizer, _imo_kwargs)
     model, criterion, optimizer, scheduler = init_model_and_optimizer(**_imo_kwargs)
+    from core.engine.trainer import configure_class_weights
+    configure_class_weights(criterion, train_loader, device)
 
     use_weight_ema = _cfg_bool(cfg, ["enable_weight_ema"], ["train", "enable_weight_ema"], default=False)
     ema_decay = float(_cfg_get(cfg, ["ema_decay"], ["train", "ema_decay"], default=0.995, cast=float))
@@ -918,9 +919,24 @@ def run_once(run_idx: int, seed: int, base_cfg: dict, args: argparse.Namespace):
     runs_dir = os.path.join(PROJECT_ROOT, "runs")
     os.makedirs(runs_dir, exist_ok=True)
     run_tag = _safe_name_part(getattr(args, "run_tag", None))
+    variant = cfg.get("ablation", {}).get("mode", "full")
+    if variant != "full":
+        run_tag = f"{variant}_{run_tag}".rstrip("_")
     tag_suffix = f"_{run_tag}" if run_tag else ""
     best_ckpt_run_path = os.path.join(runs_dir, f"best_{dataset}_{effective_text_model}_{effective_gnn_type}{tag_suffix}_run{run_idx}.pt")
     best_ckpt_alias_path = os.path.join(runs_dir, f"best_{dataset}_{effective_text_model}_{effective_gnn_type}{tag_suffix}.pt")
+    import json
+    resolved = {'seed': seed, 'model_args': model_args,
+                'config': {k:v for k,v in cfg.items() if not k.startswith('_')},
+                'split_manifest': cfg.get('_split_manifest'),
+                'layer_aggregation': ('learnable_softmax' if model.enable_learnable_layer_aggregation else
+                                      'mean' if model.layer_classif_weights is None else 'fixed_weighted'),
+                'fusion': 'global_residual_single_key' if getattr(model, 'cross_attention_granularity', 'pooled') == 'pooled' else 'token',
+                'descriptor_scaler': cfg.get('_descriptor_scaler'),
+                'class_weights': criterion.weight.detach().cpu().tolist() if isinstance(criterion, torch.nn.CrossEntropyLoss) and criterion.weight is not None else None}
+    with open(best_ckpt_run_path + '.resolved.json', 'w', encoding='utf-8') as f:
+        json.dump(resolved, f, ensure_ascii=False, indent=2, default=str)
+    print(f"[INFO] Resolved aggregation={resolved['layer_aggregation']}; fusion={resolved['fusion']}; metadata={best_ckpt_run_path}.resolved.json")
 
     if model_args["task_type"] == "regression":
         best_val = float("inf")  # lower is better
@@ -997,6 +1013,8 @@ def run_once(run_idx: int, seed: int, base_cfg: dict, args: argparse.Namespace):
         else:
             tr_loss, tr_metric = _tr_out, None
 
+        if model.structural_prototype is not None:
+            model.structural_prototype.refresh()
         eval_model = model
         if ema_model is not None:
             if epoch >= int(ema_start_epoch):
@@ -1084,8 +1102,9 @@ def run_once(run_idx: int, seed: int, base_cfg: dict, args: argparse.Namespace):
             )
 
     # load best
-    if best_state is not None:
-        model.load_state_dict(best_state)
+    if best_state is None:
+        raise RuntimeError("No valid validation checkpoint")
+    model.load_state_dict(best_state)
 
     # ------------------------
     # test
@@ -1162,7 +1181,7 @@ def main() -> None:
     parser.add_argument("--descriptor_fusion_gate_init", type=float, default=None)
     parser.add_argument("--descriptor_fusion_scale", type=float, default=None)
     parser.add_argument("--disable_descriptor_fusion_branch", action="store_true")
-    parser.add_argument("--ablation_mode", type=str, default=None, choices=["full", "graph_only", "text_only"])
+    parser.add_argument("--ablation_mode", type=str, default=None, choices=VARIANTS)
     parser.add_argument("--concat_fusion_ablation", action="store_true")
 
     args = parser.parse_args()
@@ -1240,18 +1259,18 @@ def main() -> None:
 
     if rmse_list:
         rmse_mean = float(np.mean(rmse_list))
-        rmse_std = float(np.std(rmse_list, ddof=0))
+        rmse_std = float(np.std(rmse_list, ddof=1) if len(rmse_list) > 1 else 0.0)
         mae_mean = float(np.mean(mae_list))
-        mae_std = float(np.std(mae_list, ddof=0))
+        mae_std = float(np.std(mae_list, ddof=1) if len(mae_list) > 1 else 0.0)
         print(f"Test RMSE: mean={rmse_mean:.4f}, std={rmse_std:.4f} (mean±std={rmse_mean:.4f}±{rmse_std:.4f})")
         print(f"Test MAE : mean={mae_mean:.4f}, std={mae_std:.4f} (mean±std={mae_mean:.4f}±{mae_std:.4f})")
     else:
         acc_mean = float(np.mean(acc_list))
-        acc_std = float(np.std(acc_list, ddof=0))
+        acc_std = float(np.std(acc_list, ddof=1) if len(acc_list) > 1 else 0.0)
         print(f"Test ACC: mean={acc_mean:.4f}, std={acc_std:.4f} (mean±std={acc_mean:.4f}±{acc_std:.4f})")
         if auc_list:
             auc_mean = float(np.mean(auc_list))
-            auc_std = float(np.std(auc_list, ddof=0))
+            auc_std = float(np.std(auc_list, ddof=1) if len(auc_list) > 1 else 0.0)
             print(f"Test AUC: mean={auc_mean:.4f}, std={auc_std:.4f} (mean±std={auc_mean:.4f}±{auc_std:.4f})")
 
 

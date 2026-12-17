@@ -1,12 +1,12 @@
 # Unified full multitask classification config.
-# No dataset-specific descriptor/fingerprint/fragment branch and no split special-casing.
+# The structural correction uses the same training-only settings for all four datasets.
 # Use --dataset to switch datasets; use --text_model only when the embedding file exists.
 task_type: multitask
 text_model_type: scibert
 
 device: cuda
 num_epochs: 100
-batch_size: 128
+batch_size: 256
 lr: 0.00008
 weight_decay: 0.0001
 cosine_Tmax: 100
@@ -16,17 +16,27 @@ prediction_loss_weight: 0.9
 alignment_loss_weight: 0.3
 contrastive_loss_weight: 0.3
 
+data_root: data/scage_official
 data:
-  split_strategy: multilabel_iterative
+  split_protocol: scage_official_scaffold_v1
+  split_strategy: scaffold
   split_seed: 42
   val_ratio: 0.1
   test_ratio: 0.1
   num_workers: 0
 
+readout:
+  atom_scale: 0.375
+  structural_gain: 2.0
+  landmarks: 96
+  fingerprint_weight: 0.25
+  ridge: 2.0
+
 ablation:
   mode: full
 
 model_args:
+  enable_learnable_layer_aggregation: true
   task_type: multitask
   gnn_type: molmcl
   molmcl_checkpoint: checkpoint/zinc-gnn_best.pt
@@ -40,8 +50,10 @@ model_args:
 
   num_classes: 2
   num_tasks: null
+  num_targets: 1
 
   num_prototypes: 5
+  value_range: null
   num_proto_per_class: 5
   proto_top_k: 5
   temperature: 0.1
@@ -49,4 +61,3 @@ model_args:
   enable_multilayer_supervision: true
   enable_modal_proto_alignment: true
   enable_contrastive_loss: true
-  enable_inter_class_contrastive: true

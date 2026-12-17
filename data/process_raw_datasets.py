@@ -22,6 +22,7 @@ Outputs (per dataset):
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import subprocess
@@ -146,9 +147,8 @@ def _extract_kept_indices_from_sdf(sdf_path: Path, name_prefix: str, expected_df
                 kept.append(int(name[len(name_prefix):]))
             except Exception:
                 continue
-    # If parsing fails badly, fallback to sequential mapping
-    if len(kept) == 0:
-        kept = list(range(min(expected_df_len, sum(1 for m in suppl if m is not None))))
+    if len(kept) != expected_df_len:
+        raise ValueError("An SDF row or molecule ID is missing")
     return kept
 
 def _norm_label(v) -> float:
@@ -432,6 +432,11 @@ def generate_scibert_deepseek_embeddings(
     json_path = out_dir / f"{dataset_name}_deepseek_text.json"
     pt_path = out_dir / f"{dataset_name}_full_text_embeddings_scibert.pt"
 
+    # Guard against reusing descriptions or a tensor in a different molecule order.
+    if cleaned_csv.exists() and (pt_path.exists() or sdf_path.exists() or json_path.exists()):
+        cached = pd.read_csv(cleaned_csv)["smiles"].astype(str).tolist()
+        if cached != df[smiles_col].astype(str).tolist():
+            raise ValueError("Molecule order changed. Use a separate processed directory for this input.")
     # Fast path: pt exists and matches df length
     if pt_path.exists() and is_valid_embedding_cache(str(pt_path), expected_n=len(df)):
         print(f"  ✓ Found cached SciBERT embeddings: {pt_path}")
@@ -453,7 +458,7 @@ def generate_scibert_deepseek_embeddings(
     if not sdf_path.exists():
         print("  > Step 1/2: Converting SMILES CSV -> SDF (Mol)...")
         _run_subprocess([
-            "python", str(tomol_script),
+            sys.executable, str(tomol_script),
             "--csv", str(cleaned_csv),
             "--smiles_col", "smiles",
             "--output_sdf", str(sdf_path),
@@ -465,11 +470,8 @@ def generate_scibert_deepseek_embeddings(
     kept_idx = _extract_kept_indices_from_sdf(sdf_path, name_prefix="mol_", expected_df_len=len(df))
     expected_n = len(kept_idx)
 
-    if expected_n != len(df):
-        print(
-            f"  [WARN] SDF contains {expected_n} valid molecules but cleaned df has {len(df)} rows. "
-            f"Will drop {len(df) - expected_n} rows (graphs/text will be aligned to SDF order)."
-        )
+    if kept_idx != list(range(len(df))):
+        raise ValueError("SDF molecule IDs differ from the cleaned input order")
 
     # Cache check again using expected_n
     if pt_path.exists() and is_valid_embedding_cache(str(pt_path), expected_n=expected_n):
@@ -481,7 +483,7 @@ def generate_scibert_deepseek_embeddings(
 
     print("  > Step 2/2: DeepSeek description + SciBERT embedding...")
     cmd = [
-        "python", str(sdf_script),
+        sys.executable, str(sdf_script),
         "--input_sdf", str(sdf_path),
         "--output_json", str(json_path),
         "--output_pt", str(pt_path),
@@ -845,6 +847,18 @@ def process_dataset(dataset_name: str, model_type: str, *, text_opts: Optional[D
     df = pd.read_csv(file_path)
     print(f"✓ Dataset loaded successfully: {len(df)} samples")
 
+    # Match the released cohort before paying for descriptions. The extra
+    # rows in the raw ClinTox and ToxCast files are absent from the split.
+    reference = Path(__file__).resolve().parents[1] / "configs" / "scaffold_splits.json"
+    spec = json.loads(reference.read_text(encoding="utf-8")).get(dataset_name, {})
+    if dataset_name == "tox21":
+        df[smiles_col] = df[smiles_col].str.replace("[AlH3]", "[Al]", regex=False)
+    if len(df) == spec.get("raw_rows"):
+        sequence = "\n".join(df[smiles_col].astype(str)).encode()
+        if hashlib.sha256(sequence).hexdigest() != spec["raw_smiles_sha256"]:
+            raise ValueError(f"{dataset_name}: molecule order differs from the reference raw file")
+        df = df.drop(index=spec["excluded_raw_rows"])
+
     # ---- clean ----
     print("🔄 Cleaning dataset...")
     valid_rows = []
@@ -872,6 +886,8 @@ def process_dataset(dataset_name: str, model_type: str, *, text_opts: Optional[D
             valid_rows.append(row)
 
     df_clean = pd.DataFrame(valid_rows).reset_index(drop=True)
+    if spec and len(df_clean) != spec["source_rows"]:
+        raise ValueError(f"{dataset_name}: expected {spec['source_rows']} cleaned molecules, found {len(df_clean)}")
     print(f"✓ Data cleaning completed: {len(df)} → {len(df_clean)} valid samples")
 
     # ---- embeddings ----
@@ -902,23 +918,8 @@ def process_dataset(dataset_name: str, model_type: str, *, text_opts: Optional[D
             smiles_col=smiles_col,
             **scibert_opts,
         )
-        # Align df_clean to SDF order (and thus to embedding tensor)
-        if len(kept_idx) != len(df_clean):
-            print(
-                f"  [WARN] Aligning df_clean to SDF/text pipeline: df_clean={len(df_clean)}, sdf_mols={len(kept_idx)}. "
-                f"Dropping {len(df_clean) - len(kept_idx)} rows to keep graphs/text aligned."
-            )
-            df_clean = df_clean.iloc[kept_idx].reset_index(drop=True)
-
-        if int(embeds.shape[0]) != len(df_clean):
-            n = int(embeds.shape[0])
-            if n < len(df_clean):
-                print(f"  [WARN] text_emb rows ({n}) != df_clean rows ({len(df_clean)}). Truncating df_clean to {n}.")
-                df_clean = df_clean.iloc[:n].reset_index(drop=True)
-            else:
-                raise RuntimeError(
-                    f"Text embeddings rows ({n}) larger than df_clean rows ({len(df_clean)}). Please check outputs."
-                )
+        if kept_idx != list(range(len(df_clean))) or len(embeds) != len(df_clean):
+            raise ValueError("The SDF, cleaned rows and SciBERT embeddings must have the same order and length")
     else:
         opts = text_opts or {}
         if model_type in MOLECULE_STRING_MODEL_TYPES:
@@ -1003,6 +1004,8 @@ def process_dataset(dataset_name: str, model_type: str, *, text_opts: Optional[D
             g.graph_id = torch.tensor(i, dtype=torch.long)
             graphs.append(g)
 
+    pd.DataFrame({"smiles": smiles_list}).to_csv(
+        Path(output_dir) / f"{dataset_name}_cleaned_for_text.csv", index=False)
     graph_suffix = str(graph_feat_type).lower()
     graphs_path = os.path.join(output_dir, f"{dataset_name}_full_graphs_{graph_suffix}.pt")
     torch.save(graphs, graphs_path)
@@ -1081,15 +1084,10 @@ def main():
 
     print(f"\n🚀 Starting dataset processing: {args.dataset.upper()}")
     print(f"📋 Model types: {', '.join([m.upper() for m in model_types])}")
-    print("📋 Processing strategy: Keep complete dataset, split during training")
+    print("📋 Preparing aligned features before applying the fixed partition")
 
     for mt in model_types:
-        try:
-            process_dataset(args.dataset, mt, text_opts=text_opts, graph_feat_type=args.graph_feat_type)
-        except subprocess.CalledProcessError as e:
-            print(f"❌ {mt.upper()} processing failed: {e}")
-        except Exception as e:
-            print(f"❌ {mt.upper()} processing failed: {e}")
+        process_dataset(args.dataset, mt, text_opts=text_opts, graph_feat_type=args.graph_feat_type)
 
     print(f"\n🎉 {args.dataset.upper()} dataset processing completed!")
     print(f"📁 Output directory: processed_{args.dataset.lower()}/")

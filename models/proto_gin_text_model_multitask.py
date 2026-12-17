@@ -1,4 +1,8 @@
 import torch
+from core.audit import finite as audit_finite
+from core.layer_aggregation import aggregate_layer_logits
+from models.atom_readout import atom_readout
+from models.token_attention import token_attention
 import torch.nn as nn
 import torch.nn.functional as F
 from torch_geometric.nn import (
@@ -140,7 +144,7 @@ class ProtoGNNDynamicMergingModel(nn.Module):
         # multi-layer supervision
         enable_multilayer_supervision=True,
         layer_classif_weights=None,
-        enable_learnable_layer_aggregation=False,
+        enable_learnable_layer_aggregation=True,
         prediction_graph_source="cross",
         prediction_gate_hidden_dim=128,
         prediction_gate_init=0.1,
@@ -185,6 +189,9 @@ class ProtoGNNDynamicMergingModel(nn.Module):
         **kwargs
     ):
         super().__init__()
+        self.token_cache = None
+        self.atom_scale = 0.0
+        self.structural_prototype = None
 
         # Backward/forward compatibility for main.py/config.yaml
         if enable_cross_attention is not None:
@@ -299,11 +306,13 @@ class ProtoGNNDynamicMergingModel(nn.Module):
         self.enable_gating = enable_gating
         self.enable_multilayer_supervision = enable_multilayer_supervision
         self.layer_classif_weights = layer_classif_weights
-        self.enable_learnable_layer_aggregation = bool(enable_learnable_layer_aggregation)
+        if enable_multilayer_supervision and (not enable_learnable_layer_aggregation or layer_classif_weights is not None):
+            raise ValueError("Multilayer prediction now requires learnable softmax aggregation; remove fixed layer weights")
+        self.enable_learnable_layer_aggregation = True
         self.prediction_graph_source = str(prediction_graph_source or "cross").strip().lower()
         self.prediction_gate_hidden_dim = max(1, int(prediction_gate_hidden_dim))
         self.prediction_gate_init = float(prediction_gate_init)
-        self.enable_descriptor_fusion_branch = bool(enable_descriptor_fusion_branch)
+        self.enable_descriptor_fusion_branch = bool(enable_descriptor_fusion_branch) and self.ablation_mode == 'full'
         self.descriptor_fusion_dim = max(0, int(descriptor_fusion_dim or 0))
         self.descriptor_fusion_hidden_dim = max(1, int(descriptor_fusion_hidden_dim))
         self.descriptor_fusion_dropout = float(descriptor_fusion_dropout)
@@ -821,6 +830,14 @@ class ProtoGNNDynamicMergingModel(nn.Module):
         multi-modal merging logic called externally, etc.
         """
         ablation_mode = getattr(self, "ablation_mode", "full")
+        self._audit_batch = batch_data
+        text_inputs = None
+        if self.token_cache is not None:
+            text_inputs = self.token_cache.project(batch_data.graph_id, text_data, self.text_input_proj)
+        if ablation_mode != 'text_only':
+            audit_finite(batch_data.x, 'graph input', self)
+        if ablation_mode != 'graph_only' and torch.is_tensor(text_data):
+            audit_finite(text_data, 'text input', self)
         # 1) Encode text (strict graph_only disables real text features)
         if ablation_mode == "graph_only":
             _bs = int(text_data.size(0)) if (text_data is not None and hasattr(text_data, "size") and text_data.dim() > 0) else int(batch_data.batch.max().item()) + 1
@@ -849,11 +866,20 @@ class ProtoGNNDynamicMergingModel(nn.Module):
         cross_layer_loss_total = torch.tensor(0.0, device=self.device)
 
         all_layer_logits = []
+        readout_keys = {}
         prev_graph_emb = None
 
         # ---- Graph encoder pass ----
-        if str(self.gnn_type).lower().startswith("molmcl") and (self.molmcl_encoder is not None):
-            request_node_reps = bool(cache_interpret) or (self.cross_attention_granularity == "token")
+        if ablation_mode == 'text_only':
+            for i, dim in enumerate(self.gnn_hidden_dims):
+                text_i = text_emb_list[self.layer_mapping[i]]
+                graph_i = text_i.new_zeros((text_i.size(0), dim))
+                layer_graph_emb_list.append(graph_i)
+                raw_layer_graph_emb_list.append(graph_i)
+                layer_text_emb_list.append(text_i)
+        elif str(self.gnn_type).lower().startswith("molmcl") and (self.molmcl_encoder is not None):
+            request_node_reps = (bool(self.atom_scale) or text_inputs is not None
+                                 or bool(cache_interpret) or self.cross_attention_granularity == "token")
             try:
                 mol_out = self.molmcl_encoder.encode(
                     batch_data,
@@ -897,7 +923,7 @@ class ProtoGNNDynamicMergingModel(nn.Module):
                         nf = layer_node_reps_src[src_idx] if (0 <= src_idx < len(layer_node_reps_src)) else layer_node_reps_src[-1]
                     except Exception:
                         nf = None
-                if nf is not None and self.cross_attention_granularity == "token":
+                if nf is not None and (text_inputs is not None or self.cross_attention_granularity == "token"):
                     node_tokens = self.molmcl_layer_projs[i](nf) if self.molmcl_layer_projs is not None else nf
                     graph_tokens_i, graph_token_mask_i = to_dense_batch(node_tokens, batch_idx)
 
@@ -925,6 +951,8 @@ class ProtoGNNDynamicMergingModel(nn.Module):
                         text_layer_idx,
                         graph_tokens=graph_tokens_i,
                         graph_token_mask=graph_token_mask_i,
+                        readout_keys=readout_keys,
+                        text_inputs=text_inputs,
                     )
                 elif not self._should_interact_at_layer(i):
                     pass
@@ -981,7 +1009,11 @@ class ProtoGNNDynamicMergingModel(nn.Module):
         prototype_alignment_loss = torch.tensor(0.0, device=self.device)
 
         for i, (graph_emb_i, text_emb_i) in enumerate(zip(layer_graph_emb_list, layer_text_emb_list)):
-            if local_use_alignment_unified:
+            if ablation_mode == "graph_only":
+                # Pure Graph bypasses prototype computations as well as their losses.
+                layer_fusion_emb_list.append(graph_emb_i)
+                layer_aligned_proto_distances_list.append(None)
+            elif local_use_alignment_unified:
                 if self.use_multi_level_proto and self.separate_protos_for_each_layer:
                     unified_proto = self.aligned_unified_proto_vectors_list[i]
                     aligned_graph_emb = self.graph_to_alignment[i](graph_emb_i)
@@ -1137,7 +1169,14 @@ class ProtoGNNDynamicMergingModel(nn.Module):
                     logits_i = (1.0 - logit_gate) * raw_logits_i + logit_gate * cross_logits_i
                 else:
                     head_input = torch.where(torch.isfinite(head_input), head_input, torch.zeros_like(head_input))
-                    logits_i = self.layer_classifiers[i](head_input)
+                    if self.atom_scale:
+                        if i not in readout_keys or layer_node_reps_src is None:
+                            raise RuntimeError("Missing atom states or text key for this interaction layer")
+                        nodes = self.molmcl_layer_projs[i](layer_node_reps_src[self.molmcl_layer_map[i]])
+                        logits_i = atom_readout(self.layer_classifiers[i], head_input, readout_keys[i],
+                                                nodes, batch_idx, self.atom_scale)
+                    else:
+                        logits_i = self.layer_classifiers[i](head_input)
                 all_layer_logits.append(logits_i)
             else:
                 if i == len(self.gnn_layers) - 1:
@@ -1166,21 +1205,9 @@ class ProtoGNNDynamicMergingModel(nn.Module):
                 )
             cross_layer_loss_total *= self.cross_layer_alpha
 
-        # combine
+        # Shared trainable softmax aggregation; single-layer mode has no aggregation.
         if self.enable_multilayer_supervision:
-            if self.enable_learnable_layer_aggregation and self.layer_aggregation_logits is not None:
-                weights = torch.softmax(self.layer_aggregation_logits[:len(all_layer_logits)], dim=0)
-                final_logits = 0
-                for w, out_i in zip(weights, all_layer_logits):
-                    final_logits += w * out_i
-            elif self.layer_classif_weights is None:
-                final_logits = sum(all_layer_logits) / len(all_layer_logits)
-            else:
-                norm_factor = sum(self.layer_classif_weights)
-                final_logits = 0
-                for w, out_i in zip(self.layer_classif_weights, all_layer_logits):
-                    final_logits += w * out_i
-                final_logits /= (norm_factor + 1e-8)
+            final_logits = aggregate_layer_logits(all_layer_logits, self.layer_aggregation_logits)
         else:
             final_logits = all_layer_logits[-1]
 
@@ -1203,6 +1230,7 @@ class ProtoGNNDynamicMergingModel(nn.Module):
             else:
                 final_logits = final_logits + float(self.descriptor_fusion_scale) * desc_gate * desc_logits
 
+        audit_finite(final_logits, 'final logits', self)
         # 4) Basic contrastive
         inter_class_contrastive_loss = torch.tensor(0.0, device=self.device)
         
@@ -1256,6 +1284,9 @@ class ProtoGNNDynamicMergingModel(nn.Module):
         )
 
         # Return
+        if not self.training and self.structural_prototype is not None:
+            final_logits = self.structural_prototype.correct(final_logits, batch_data.graph_id)
+
         if return_features:
             # Return features for t-SNE visualization
             # Default outputs keep backward compatibility (last-layer features).
@@ -1395,7 +1426,13 @@ class ProtoGNNDynamicMergingModel(nn.Module):
         text_layer_idx: int,
         graph_tokens: torch.Tensor | None = None,
         graph_token_mask: torch.Tensor | None = None,
+        readout_keys=None,
+        text_inputs=None,
     ):
+        if text_inputs is not None:
+            return token_attention(self, layer_idx, graph_emb_i, current_text_emb,
+                                   graph_tokens, graph_token_mask, text_inputs)
+
         use_token_attention = (
             self.cross_attention_granularity == "token"
             and self._token_cross_attention_available(graph_tokens, graph_token_mask, text_layer_idx)
@@ -1454,6 +1491,8 @@ class ProtoGNNDynamicMergingModel(nn.Module):
             graph_emb_i = updated_graph_2d.squeeze(1)
             current_text_emb = updated_text_2d.squeeze(1)
 
+        if self.atom_scale and readout_keys is not None:
+            readout_keys[layer_idx] = t2g  # key used in the final text-to-graph update
         return graph_emb_i, current_text_emb
 
     def _compute_prototype_distances(self, emb, prototype_vectors):

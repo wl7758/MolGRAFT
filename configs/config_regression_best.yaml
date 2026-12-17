@@ -7,7 +7,7 @@ text_model_type: scibert
 
 device: cuda
 num_epochs: 100
-batch_size: 128
+batch_size: 256
 lr: 0.00008
 weight_decay: 0.0001
 cosine_Tmax: 100
@@ -33,11 +33,21 @@ descriptor_aux_loss_weight: 0.0
 enable_descriptor_fusion_branch: true
 descriptor_fusion_include_fragments: true
 
+data_root: data/scage_official
 data:
-  split_strategy: auto
+  split_protocol: scage_official_scaffold_v1
+  split_strategy: scaffold
   split_seed: 42
   val_ratio: 0.1
   test_ratio: 0.1
+  num_workers: 0
+
+readout:
+  atom_scale: 0.375
+  structural_gain: 2.0
+  landmarks: 96
+  fingerprint_weight: 0.25
+  ridge: 2.0
 
 ablation:
   mode: full

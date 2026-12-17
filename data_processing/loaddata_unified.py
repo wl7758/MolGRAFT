@@ -1,19 +1,7 @@
 #!/usr/bin/env python
 # -*- coding: utf-8 -*-
-"""data_processing/loaddata.py (unified)
-
-这个版本把 **单任务分类 / 多分类 / 回归** 的 runtime split 逻辑统一起来：
-
-- classification (binary)：继续使用“重试 stratified split，确保 valid/test 都含 0/1”，避免 AUC=None
-- classification (multiclass)：一次 stratified split（不强制每个类都出现）
-- regression：random stratified split（对连续 y 做分位数分箱后 stratify；不把 y 强转成 int）
-
-同时保留：
-- 如果存在 aligned_* 文件就优先使用（保证可复现）
-- 每个 split 打印合理的统计信息
-
-覆盖到你的项目：
-  <项目根目录>/data_processing/loaddata.py
+"""Unified loader: scaffold by default; explicit legacy random/stratified options.
+Full feature caches are re-partitioned at runtime; old aligned splits never override config.
 """
 
 from __future__ import annotations
@@ -25,6 +13,7 @@ import numpy as np
 import torch
 from torch_geometric.loader import DataLoader
 from sklearn.model_selection import train_test_split
+from data_processing.scaffold_split import split_options, split_and_record, record_partition
 
 
 def _project_root() -> str:
@@ -169,18 +158,18 @@ def _make_regression_strata(y: np.ndarray, max_bins: int = 10, min_bins: int = 2
         except Exception:
             continue
     return None
-def _runtime_split_binary_retry(graphs: List, embeds: torch.Tensor, max_tries: int = 50):
+def _runtime_split_binary_retry(graphs: List, embeds: torch.Tensor, max_tries: int = 50, seed: int = 42):
     labels = _extract_labels_int(graphs)
     idx = np.arange(len(graphs))
     if labels is None:
-        tr, tmp = train_test_split(idx, test_size=0.2, random_state=42)
-        va, te = train_test_split(tmp, test_size=0.5, random_state=42)
+        tr, tmp = train_test_split(idx, test_size=0.2, random_state=seed)
+        va, te = train_test_split(tmp, test_size=0.5, random_state=seed)
         return (
             [graphs[i] for i in tr], [graphs[i] for i in va], [graphs[i] for i in te],
             embeds[tr], embeds[va], embeds[te],
         )
 
-    for rs in range(42, 42 + max_tries):
+    for rs in range(seed, seed + max_tries):
         tr, tmp = train_test_split(idx, test_size=0.2, random_state=rs, stratify=labels)
         tmp_labels = labels[tmp]
         va, te = train_test_split(tmp, test_size=0.5, random_state=rs, stratify=tmp_labels)
@@ -203,25 +192,27 @@ def _runtime_split_binary_retry(graphs: List, embeds: torch.Tensor, max_tries: i
     )
 
 
-def _runtime_split_multiclass(graphs: List, embeds: torch.Tensor):
+def _runtime_split_multiclass(graphs: List, embeds: torch.Tensor, seed: int = 42, strict: bool = False):
     labels = _extract_labels_int(graphs)
     idx = np.arange(len(graphs))
     if labels is None:
-        tr, tmp = train_test_split(idx, test_size=0.2, random_state=42)
-        va, te = train_test_split(tmp, test_size=0.5, random_state=42)
+        tr, tmp = train_test_split(idx, test_size=0.2, random_state=seed)
+        va, te = train_test_split(tmp, test_size=0.5, random_state=seed)
     else:
         try:
-            tr, tmp = train_test_split(idx, test_size=0.2, random_state=42, stratify=labels)
-            va, te = train_test_split(tmp, test_size=0.5, random_state=42, stratify=labels[tmp])
+            tr, tmp = train_test_split(idx, test_size=0.2, random_state=seed, stratify=labels)
+            va, te = train_test_split(tmp, test_size=0.5, random_state=seed, stratify=labels[tmp])
         except Exception:
-            tr, tmp = train_test_split(idx, test_size=0.2, random_state=42)
-            va, te = train_test_split(tmp, test_size=0.5, random_state=42)
+            if strict:
+                raise
+            tr, tmp = train_test_split(idx, test_size=0.2, random_state=seed)
+            va, te = train_test_split(tmp, test_size=0.5, random_state=seed)
 
     if labels is not None:
         _print_label_dist("Train", labels[tr])
         _print_label_dist("Valid", labels[va])
         _print_label_dist("Test", labels[te])
-        print("[INFO] Runtime random stratified split (multiclass, 80/10/10) done with random_state=42")
+        print(f"[INFO] Runtime random stratified split (multiclass, 80/10/10) done with random_state={seed}")
 
     return (
         [graphs[i] for i in tr], [graphs[i] for i in va], [graphs[i] for i in te],
@@ -231,7 +222,7 @@ def _runtime_split_multiclass(graphs: List, embeds: torch.Tensor):
 
 
 def _runtime_split_regression(graphs: List, embeds: torch.Tensor, config: dict | None = None):
-    """80/10/10 random split for regression (paper-style by default).
+    """Legacy random/stratified regression split; scaffold dispatch is in load_data.
 
     When config explicitly sets split_strategy=stratified, quantile-binned stratification
     is used as a best-effort approximation for continuous targets.
@@ -241,32 +232,38 @@ def _runtime_split_regression(graphs: List, embeds: torch.Tensor, config: dict |
 
     cfg = config or {}
     data_cfg = cfg.get('data', {}) if isinstance(cfg.get('data', {}), dict) else {}
-    strategy = str(data_cfg.get('split_strategy', cfg.get('split_strategy', 'auto'))).strip().lower()
+    strategy, seed = split_options(cfg)
+    if strategy not in {'auto', 'random', 'stratified'}:
+        raise ValueError('Use load_data for scaffold splitting with validated molecular identities')
     bins = int(cfg.get('regression_stratify_bins', 10))
 
     use_stratify = (strategy == 'stratified') and (y is not None)
     strata = _make_regression_strata(y, max_bins=bins) if use_stratify else None
+    if strategy == 'stratified' and strata is None:
+        raise ValueError('Requested regression stratification cannot form valid target bins')
 
     try:
         if strata is not None:
-            tr, tmp = train_test_split(idx, test_size=0.2, random_state=42, stratify=strata)
+            tr, tmp = train_test_split(idx, test_size=0.2, random_state=seed, stratify=strata)
             strata_tmp = strata[tmp]
-            va, te = train_test_split(tmp, test_size=0.5, random_state=42, stratify=strata_tmp)
+            va, te = train_test_split(tmp, test_size=0.5, random_state=seed, stratify=strata_tmp)
             split_type = 'stratified (regression; binned)'
         else:
-            tr, tmp = train_test_split(idx, test_size=0.2, random_state=42)
-            va, te = train_test_split(tmp, test_size=0.5, random_state=42)
+            tr, tmp = train_test_split(idx, test_size=0.2, random_state=seed)
+            va, te = train_test_split(tmp, test_size=0.5, random_state=seed)
             split_type = 'random (paper-style 80/10/10)'
     except Exception:
-        tr, tmp = train_test_split(idx, test_size=0.2, random_state=42)
-        va, te = train_test_split(tmp, test_size=0.5, random_state=42)
+        if strategy == 'stratified':
+            raise
+        tr, tmp = train_test_split(idx, test_size=0.2, random_state=seed)
+        va, te = train_test_split(tmp, test_size=0.5, random_state=seed)
         split_type = 'random (paper-style 80/10/10; fallback)'
 
     if y is not None:
         _print_reg_stats('Train', y[tr])
         _print_reg_stats('Valid', y[va])
         _print_reg_stats('Test', y[te])
-        print(f"[INFO] Runtime {split_type} split done with random_state=42")
+        print(f"[INFO] Runtime {split_type} split done with random_state={seed}")
 
     return (
         [graphs[i] for i in tr], [graphs[i] for i in va], [graphs[i] for i in te],
@@ -283,75 +280,57 @@ def load_data(dataset_name: str, batch_size: int, device: torch.device, config: 
     if not data_root:
         data_root = os.path.join(project_root, "data")
     else:
-        data_root = os.path.abspath(os.path.expanduser(str(data_root)))
+        data_root = os.path.abspath(os.path.join(project_root, os.path.expanduser(str(data_root))))
 
     processed_dir = os.path.join(data_root, f"processed_{dataset_name}")
     wants_token_text = _wants_token_text(config)
 
-    # prefer aligned if exists
+    strategy, seed = split_options(config)
     graph_feat_type = _resolve_graph_feat_type(config)
-    train_g = os.path.join(processed_dir, f"aligned_{dataset_name}_train_graphs_{graph_feat_type}.pt")
-    valid_g = os.path.join(processed_dir, f"aligned_{dataset_name}_valid_graphs_{graph_feat_type}.pt")
-    test_g = os.path.join(processed_dir, f"aligned_{dataset_name}_test_graphs_{graph_feat_type}.pt")
-    if not all(os.path.exists(p) for p in [train_g, valid_g, test_g]):
-        train_g = os.path.join(processed_dir, f"aligned_{dataset_name}_train_graphs.pt")
-        valid_g = os.path.join(processed_dir, f"aligned_{dataset_name}_valid_graphs.pt")
-        test_g = os.path.join(processed_dir, f"aligned_{dataset_name}_test_graphs.pt")
-    if wants_token_text:
-        train_e = os.path.join(processed_dir, f"aligned_{dataset_name}_train_text_token_embeddings_{text_model_type}.pt")
-        valid_e = os.path.join(processed_dir, f"aligned_{dataset_name}_valid_text_token_embeddings_{text_model_type}.pt")
-        test_e = os.path.join(processed_dir, f"aligned_{dataset_name}_test_text_token_embeddings_{text_model_type}.pt")
-        if not all(os.path.exists(p) for p in [train_e, valid_e, test_e]):
-            train_e = os.path.join(processed_dir, f"aligned_{dataset_name}_train_text_embeddings_{text_model_type}.pt")
-            valid_e = os.path.join(processed_dir, f"aligned_{dataset_name}_valid_text_embeddings_{text_model_type}.pt")
-            test_e = os.path.join(processed_dir, f"aligned_{dataset_name}_test_text_embeddings_{text_model_type}.pt")
+    if strategy not in {"scaffold", "random", "auto", "stratified"}:
+        raise ValueError(f"Unsupported unified-loader strategy: {strategy}")
+    full_graphs_path = os.path.join(processed_dir, f"{dataset_name}_full_graphs_{graph_feat_type}.pt")
+    if not os.path.exists(full_graphs_path):
+        full_graphs_path = os.path.join(processed_dir, f"{dataset_name}_full_graphs.pt")
+    full_embeds_path = None
+    for cand in _text_embedding_candidates(processed_dir, dataset_name, text_model_type, token=wants_token_text):
+        if os.path.exists(cand):
+            full_embeds_path = cand
+            break
+    if full_embeds_path is None:
+        full_embeds_path = _text_embedding_candidates(processed_dir, dataset_name, text_model_type, token=wants_token_text)[0]
+    if not (os.path.exists(full_graphs_path) and os.path.exists(full_embeds_path)):
+        raise FileNotFoundError(f"Full graph/text caches required in {processed_dir}; legacy aligned splits cannot override requested {strategy} split")
+
+    print(f"[INFO] Loading aligned graph and text caches from {processed_dir}")
+    graphs = torch_load_compat(full_graphs_path, map_location=device)
+    embed_device = "cpu" if wants_token_text else device
+    embeds = torch_load_compat(full_embeds_path, map_location=embed_device)
+
+    if len(graphs) != len(embeds):
+        raise ValueError("Graph/text cache length mismatch")
+    task_type = _get_task_type(config)
+    if strategy == "scaffold":
+        tr, va, te = split_and_record(graphs, dataset_name, processed_dir, config)
+        train_graphs, valid_graphs, test_graphs = ([graphs[i] for i in part] for part in (tr, va, te))
+        train_embeds, valid_embeds, test_embeds = (embeds[part] for part in (tr, va, te))
+    elif task_type == "regression" or strategy == "random":
+        train_graphs, valid_graphs, test_graphs, train_embeds, valid_embeds, test_embeds = _runtime_split_regression(graphs, embeds, config)
     else:
-        train_e = os.path.join(processed_dir, f"aligned_{dataset_name}_train_text_embeddings_{text_model_type}.pt")
-        valid_e = os.path.join(processed_dir, f"aligned_{dataset_name}_valid_text_embeddings_{text_model_type}.pt")
-        test_e = os.path.join(processed_dir, f"aligned_{dataset_name}_test_text_embeddings_{text_model_type}.pt")
-
-    if all(os.path.exists(p) for p in [train_g, valid_g, test_g, train_e, valid_e, test_e]):
-        print(f"[INFO] Using ALIGNED split dataset: {processed_dir}")
-        train_graphs = torch_load_compat(train_g, map_location=device)
-        valid_graphs = torch_load_compat(valid_g, map_location=device)
-        test_graphs = torch_load_compat(test_g, map_location=device)
-        embed_device = "cpu" if wants_token_text else device
-        train_embeds = torch_load_compat(train_e, map_location=embed_device)
-        valid_embeds = torch_load_compat(valid_e, map_location=embed_device)
-        test_embeds = torch_load_compat(test_e, map_location=embed_device)
-    else:
-        full_graphs_path = os.path.join(processed_dir, f"{dataset_name}_full_graphs_{graph_feat_type}.pt")
-        if not os.path.exists(full_graphs_path):
-            full_graphs_path = os.path.join(processed_dir, f"{dataset_name}_full_graphs.pt")
-        full_embeds_path = None
-        for cand in _text_embedding_candidates(processed_dir, dataset_name, text_model_type, token=wants_token_text):
-            if os.path.exists(cand):
-                full_embeds_path = cand
-                break
-        if full_embeds_path is None:
-            full_embeds_path = _text_embedding_candidates(processed_dir, dataset_name, text_model_type, token=wants_token_text)[0]
-        if not (os.path.exists(full_graphs_path) and os.path.exists(full_embeds_path)):
-            raise FileNotFoundError(f"Missing processed files in {processed_dir}")
-
-        print(f"[INFO] Using FULL dataset + runtime split: {processed_dir}")
-        graphs = torch_load_compat(full_graphs_path, map_location=device)
-        embed_device = "cpu" if wants_token_text else device
-        embeds = torch_load_compat(full_embeds_path, map_location=embed_device)
-
-        task_type = _get_task_type(config)
-        if task_type == "regression":
-            train_graphs, valid_graphs, test_graphs, train_embeds, valid_embeds, test_embeds = _runtime_split_regression(graphs, embeds, config)
+        labels = _extract_labels_int(graphs)
+        is_binary = False
+        if labels is not None:
+            uniq = np.unique(labels)
+            is_binary = (uniq.size <= 2) and set(uniq.tolist()).issubset({0, 1})
+        if is_binary:
+            train_graphs, valid_graphs, test_graphs, train_embeds, valid_embeds, test_embeds = _runtime_split_binary_retry(graphs, embeds, seed=seed)
         else:
-            labels = _extract_labels_int(graphs)
-            is_binary = False
-            if labels is not None:
-                uniq = np.unique(labels)
-                is_binary = (uniq.size <= 2) and set(uniq.tolist()).issubset({0, 1})
-            if is_binary:
-                train_graphs, valid_graphs, test_graphs, train_embeds, valid_embeds, test_embeds = _runtime_split_binary_retry(graphs, embeds)
-            else:
-                train_graphs, valid_graphs, test_graphs, train_embeds, valid_embeds, test_embeds = _runtime_split_multiclass(graphs, embeds)
+            train_graphs, valid_graphs, test_graphs, train_embeds, valid_embeds, test_embeds = _runtime_split_multiclass(graphs, embeds, seed=seed, strict=strategy == 'stratified')
 
+    if strategy != 'scaffold':
+        positions = {id(g):i for i,g in enumerate(graphs)}
+        parts = [[positions[id(g)] for g in part] for part in (train_graphs, valid_graphs, test_graphs)]
+        record_partition(graphs, dataset_name, processed_dir, config, parts)
     _attach_text_embed(train_graphs, train_embeds)
     _attach_text_embed(valid_graphs, valid_embeds)
     _attach_text_embed(test_graphs, test_embeds)

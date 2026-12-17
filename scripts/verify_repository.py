@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import py_compile
 import sys
 import tempfile
@@ -23,6 +24,16 @@ EXPECTED = [
     "models/proto_gin_text_model.py",
     "models/proto_gin_text_model_multitask.py",
     "models/molmcl_graph_encoder.py",
+    "assets/model_workflow.png",
+    "core/audit.py",
+    "core/layer_aggregation.py",
+    "models/readout.py",
+    "models/atom_readout.py",
+    "models/structural_prototype.py",
+    "models/token_attention.py",
+    "data_processing/scaffold_split.py",
+    "configs/scaffold_splits.json",
+    "scripts/prepare_scage_official.py",
     "data/process_raw_datasets.py",
     "data/user_text_scripts/tomol.py",
     "data/user_text_scripts/sdf_to_deepseek_desc2.py",
@@ -56,16 +67,42 @@ def sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
+def check_partitions() -> None:
+    splits = json.loads((ROOT / "configs/scaffold_splits.json").read_text(encoding="utf-8"))
+    expected = {"bace": 1513, "bbbp": 2039, "clintox": 1477, "tox21": 7831,
+                "sider": 1427, "toxcast": 8576, "esol": 916, "freesolv": 642,
+                "lipophilicity": 4200}
+    if set(splits) != set(expected):
+        fail("Expected the nine fixed scaffold partitions")
+    for dataset, count in expected.items():
+        spec = splits[dataset]
+        parts = [spec[part] for part in ("train", "valid", "test")]
+        if not all(parts) or sorted(i for part in parts for i in part) != list(range(count)):
+            fail(f"{dataset} has overlapping, missing or invalid indices")
+        order = spec.get("source_order", list(range(spec["source_rows"])))
+        if len(order) != count or len(set(order)) != count or min(order) < 0 or max(order) >= spec["source_rows"]:
+            fail(f"Invalid source mapping for {dataset}")
+    print("[OK] Nine scaffold partitions cover their cohorts exactly once.")
+
+
 def main() -> int:
     missing = [name for name in EXPECTED if not (ROOT / name).is_file()]
     if missing:
         fail("Missing expected files: " + ", ".join(missing))
 
+    check_partitions()
     for name in CONFIGS:
         with (ROOT / name).open("r", encoding="utf-8") as handle:
             parsed = yaml.safe_load(handle)
         if not isinstance(parsed, dict) or "model_args" not in parsed:
             fail(f"Invalid paper config: {name}")
+        if parsed["data"].get("split_protocol") != "scage_official_scaffold_v1":
+            fail(f"Expected fixed scaffold indices in {name}")
+        if not parsed["model_args"].get("enable_learnable_layer_aggregation"):
+            fail(f"Missing learned layer weights in {name}")
+        readout = parsed.get("readout", {})
+        if not {"atom_scale", "structural_gain", "landmarks", "fingerprint_weight", "ridge"} <= set(readout):
+            fail(f"Incomplete readout configuration in {name}")
 
     with tempfile.TemporaryDirectory() as compile_dir:
         compile_root = Path(compile_dir)

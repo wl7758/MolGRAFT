@@ -141,11 +141,16 @@ def init_model_and_optimizer(
     cosine_Tmax: int,
     device: torch.device,
     config: Optional[dict] = None,
+    train_loader=None,
 ):
     safe_args = _translate_args_for_author_model(model_class, model_args)
     _print_key_model_args(safe_args)
 
-    model = model_class(**safe_args).to(device)
+    model = model_class(**safe_args)
+    if config and "readout" in config:
+        from models.readout import configure_readout
+        configure_readout(model, config, train_loader)
+    model.to(device)
 
     task_type = str((model_args or {}).get("task_type", "classification")).lower()
     if task_type == "regression":
@@ -170,9 +175,13 @@ def init_model_and_optimizer(
     return model, criterion, optimizer, scheduler
 
 
+from core.audit import finite as audit_finite, fail as audit_fail
+import numpy as np
+
+
 def _compute_binary_class_weights(train_loader) -> Optional[torch.Tensor]:
     cnt0, cnt1 = 0, 0
-    for batch in train_loader:
+    for batch in train_loader.dataset:
         y = batch.y.view(-1)
         for v in y.detach().cpu().numpy().tolist():
             try:
@@ -183,12 +192,24 @@ def _compute_binary_class_weights(train_loader) -> Optional[torch.Tensor]:
                 cnt0 += 1
             elif iv == 1:
                 cnt1 += 1
+            else:
+                return None  # multiclass CE must not receive binary weights
     total = cnt0 + cnt1
     if total == 0 or cnt0 == 0 or cnt1 == 0:
         return None
     w0 = total / (2.0 * cnt0)
     w1 = total / (2.0 * cnt1)
     return torch.tensor([w0, w1], dtype=torch.float32)
+
+
+def configure_class_weights(criterion, loader, device):
+    if isinstance(criterion, nn.CrossEntropyLoss) and not getattr(criterion, '_weights_initialized', False):
+        if criterion.weight is None:
+            weight = _compute_binary_class_weights(loader)
+            if weight is not None:
+                criterion.weight = weight.to(device)
+        criterion._weights_initialized = True
+    return criterion
 
 
 def _linear_warmup(epoch: int, warmup_epochs: int) -> float:
@@ -419,6 +440,8 @@ def train_one_epoch(
     descriptor_aux_targets: Optional[torch.Tensor] = None,
 ) -> Tuple[float, float]:
     model.train()
+    if getattr(model, 'layer_aggregation_logits', None) is not None:
+        print(f'[INFO] Epoch {epoch+1} layer_weights={torch.softmax(model.layer_aggregation_logits.detach(), dim=0).cpu().tolist()}')
 
     # 回归任务：criterion=MSELoss/L1Loss/SmoothL1Loss（init_model_and_optimizer 已设置）
     is_reg = isinstance(criterion, (nn.MSELoss, nn.L1Loss, nn.SmoothL1Loss))
@@ -457,12 +480,9 @@ def train_one_epoch(
     ) * aux_decay
     # 回归任务（论文实现）也允许启用 align/proto：align 用 KL(alpha_g||alpha_t)，proto 用 K-means 伪类对比。
 
-    if epoch == 0 and isinstance(criterion, nn.CrossEntropyLoss):
-        w = _compute_binary_class_weights(train_loader)
-        if w is not None:
-            w = w.to(device)
-            criterion = nn.CrossEntropyLoss(weight=w)
-            print(f"[INFO] Auto class weight enabled for binary CE: w0={w[0].item():.4f}, w1={w[1].item():.4f}")
+    configure_class_weights(criterion, train_loader, device)
+    if isinstance(criterion, nn.CrossEntropyLoss):
+        print(f'[INFO] Epoch {epoch+1} criterion.weight={criterion.weight}')
 
     total_loss = 0.0
     correct = 0
@@ -518,6 +538,11 @@ def train_one_epoch(
             descriptor_features=descriptor_features,
         )
 
+        if model.structural_prototype is not None:
+            prediction = out[0] if isinstance(out, (tuple, list)) else out
+            model.structural_prototype.stage(batch.graph_id, batch.y, prediction, is_reg,
+                                             (use_y_std, y_mean, y_std))
+
         if isinstance(out, (tuple, list)):
             logits = out[0]
             graph_features = out[1] if len(out) >= 2 else None
@@ -528,9 +553,7 @@ def train_one_epoch(
             loss_dict = {}
 
         # logits 若 NaN/Inf：跳过
-        if not torch.isfinite(logits).all():
-            skipped += 1
-            continue
+        audit_finite(logits, "logits", model, batch)
 
         if not first_batch_logged:
             with torch.no_grad():
@@ -546,24 +569,35 @@ def train_one_epoch(
             pred_loss = criterion(logits_flat, y_for_loss)
         else:
             pred_loss = criterion(logits, y.long())
-        pred_loss = torch.nan_to_num(pred_loss, nan=0.0, posinf=0.0, neginf=0.0)
+        pred_loss = audit_finite(pred_loss, "pred_loss", model, batch)
 
         align_loss = torch.tensor(0.0, device=device)
         proto_loss = torch.tensor(0.0, device=device)
         if want_aux and isinstance(loss_dict, dict):
-            align_loss = torch.nan_to_num(loss_dict.get("align", align_loss), nan=0.0, posinf=0.0, neginf=0.0)
-            proto_loss = torch.nan_to_num(loss_dict.get("proto", proto_loss), nan=0.0, posinf=0.0, neginf=0.0)
+            align_loss = audit_finite(loss_dict.get("align", align_loss), "align", model, batch)
+            proto_loss = audit_finite(loss_dict.get("proto", proto_loss), "proto", model, batch)
+
+        if n_batches == 0:
+            for name, weight, aux in (("align", eff_align_w, align_loss), ("proto", eff_proto_w, proto_loss)):
+                if weight > 0:
+                    if not aux.requires_grad:
+                        audit_fail(model, f"Enabled {name} loss has no gradient path", batch)
+                    grads = torch.autograd.grad(aux, [p for p in model.parameters() if p.requires_grad], retain_graph=True, allow_unused=True)
+                    norm = sum(float(g.detach().square().sum()) for g in grads if g is not None)
+                    if not np.isfinite(norm) or norm <= 0:
+                        audit_fail(model, f"Enabled {name} loss has zero/non-finite gradient norm", batch)
+                    print(f"[INFO] Auxiliary {name}: raw={aux.item():.6g}, weight={weight:.6g}, grad_norm={norm**0.5:.6g}")
 
         value_proto_loss = torch.tensor(0.0, device=device)
         if eff_value_proto_w > 0.0 and bool(getattr(model, "enable_value_aware_regression_prototypes", False)):
             value_proto_loss = _value_proto_loss(model, graph_features, y, config, device)
-            value_proto_loss = torch.nan_to_num(value_proto_loss, nan=0.0, posinf=0.0, neginf=0.0)
+            value_proto_loss = audit_finite(value_proto_loss, "value_proto_loss", model, batch)
 
         rank_loss = torch.tensor(0.0, device=device)
         if eff_rank_w > 0.0 and is_reg:
             rank_margin = _cfg_float(config, "rank_margin", 0.2)
             rank_loss = _pairwise_regression_ranking_loss(logits_flat, y_for_loss, rank_margin)
-            rank_loss = torch.nan_to_num(rank_loss, nan=0.0, posinf=0.0, neginf=0.0)
+            rank_loss = audit_finite(rank_loss, "rank_loss", model, batch)
 
         desc_aux_loss = torch.tensor(0.0, device=device)
         if eff_desc_aux_w > 0.0 and isinstance(loss_dict, dict):
@@ -574,7 +608,7 @@ def train_one_epoch(
                 if graph_ids.numel() == desc_pred.size(0):
                     desc_target = descriptor_aux_targets.index_select(0, graph_ids).to(device)
                     desc_aux_loss = F.mse_loss(desc_pred, desc_target)
-                    desc_aux_loss = torch.nan_to_num(desc_aux_loss, nan=0.0, posinf=0.0, neginf=0.0)
+                    desc_aux_loss = audit_finite(desc_aux_loss, "desc_aux_loss", model, batch)
 
         batch_align_w = eff_align_w
         batch_proto_w = eff_proto_w
@@ -623,19 +657,15 @@ def train_one_epoch(
                 + batch_rank_w * rank_loss
                 + batch_desc_aux_w * desc_aux_loss
             )
-        loss = torch.nan_to_num(loss, nan=0.0, posinf=0.0, neginf=0.0)
+        loss = audit_finite(loss, "loss", model, batch)
 
-        if not torch.isfinite(loss):
-            skipped += 1
-            continue
+        audit_finite(loss, "total_loss", model, batch)
 
         loss.backward()
 
         # ✅ 如果梯度不 finite：跳过这一步更新
         if _has_nonfinite_grad(model):
-            skipped_grad += 1
-            optimizer.zero_grad(set_to_none=True)
-            continue
+            audit_fail(model, "Non-finite gradients", batch)
 
         if grad_clip_norm and grad_clip_norm > 0:
             torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=float(grad_clip_norm))

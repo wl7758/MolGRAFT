@@ -30,6 +30,7 @@ if _ROOT_DIR not in sys.path:
 
 from data_processing.loaddata_multitask import load_data  # SciBERT pipeline (separate text tensor)
 from models.proto_gin_text_model_multitask import ProtoGNNDynamicMergingModel
+from models.readout import VARIANTS, configure_readout, configure_variant
 
 
 DESCRIPTOR_AUX_NAMES = [
@@ -72,14 +73,6 @@ def _pick(*values):
         if v is not None:
             return v
     return None
-
-
-def _get_ablation_mode(cfg: Dict[str, Any]) -> str:
-    mode = _safe_get(cfg, 'ablation.mode', 'full')
-    if mode is None:
-        mode = 'full'
-    mode = str(mode).lower().strip()
-    return mode if mode in {'full', 'graph_only', 'text_only'} else 'full'
 
 
 def _load_yaml_config(path: str) -> Dict[str, Any]:
@@ -145,7 +138,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--proto_top_k", type=int, default=None)
     parser.add_argument("--attention_heads", type=int, default=None)
     parser.add_argument("--cross_modal_update_scale", type=float, default=None)
-    parser.add_argument("--ablation_mode", type=str, default=None, choices=["full", "graph_only", "text_only"])
+    parser.add_argument("--ablation_mode", type=str, default=None, choices=VARIANTS)
     parser.add_argument("--concat_fusion_ablation", action="store_true")
 
     parser.add_argument("--enable_cross_attention", action="store_true")
@@ -237,6 +230,8 @@ def _set_seed(seed: int):
         torch.cuda.manual_seed_all(seed)
     torch.backends.cudnn.deterministic = True
     torch.backends.cudnn.benchmark = False
+    torch.backends.cuda.matmul.allow_tf32 = False
+    torch.backends.cudnn.allow_tf32 = False
 
 
 def _bce_with_mask(
@@ -447,7 +442,8 @@ def _build_descriptor_fusion_features(dataset: str, train_loader, cfg: Dict[str,
     fragment_end = fragment_start + len(fragment_fns)
     fp_generator = rdFingerprintGenerator.GetMorganGenerator(radius=fp_radius, fpSize=fp_bits) if include_fp else None
 
-    processed_dir = os.path.join(_ROOT_DIR, "data", f"processed_{dataset}")
+    data_root = os.path.abspath(os.path.join(_ROOT_DIR, str(cfg.get('data_root', 'data'))))
+    processed_dir = os.path.join(data_root, f"processed_{dataset}")
     csv_path = os.path.join(processed_dir, f"{dataset}_cleaned_for_text.csv")
     if not os.path.exists(csv_path):
         csv_path = os.path.join(_ROOT_DIR, f"{dataset}.csv")
@@ -695,12 +691,15 @@ def _display_resolved_split_strategy(requested_split, dataset: str, task_type: s
 def _build_common(args: argparse.Namespace) -> Dict[str, Any]:
     config_path = args.config_file if args.config_file else args.config
     cfg = _load_yaml_config(config_path)
+    if not cfg:
+        raise ValueError(f"Missing or empty multitask configuration: {config_path}")
 
     if args.ablation_mode is not None:
         cfg.setdefault("ablation", {})["mode"] = str(args.ablation_mode)
     if args.concat_fusion_ablation:
         cfg.setdefault("model_args", {})["concat_fusion_ablation"] = True
 
+    ablation_mode = configure_variant(cfg)
     dataset_cfg = _safe_get(cfg, "dataset_name", None) or _safe_get(cfg, "data.dataset", None)
     text_model_cfg = _safe_get(cfg, "text_model_type", None) or _safe_get(cfg, "model_args.text_model_type", None)
 
@@ -765,7 +764,6 @@ def _build_common(args: argparse.Namespace) -> Dict[str, Any]:
     model_cfg = _safe_get(cfg, "model_args", {}) if isinstance(_safe_get(cfg, "model_args", {}), dict) else {}
     data_cfg = _safe_get(cfg, "data", {}) if isinstance(_safe_get(cfg, "data", {}), dict) else {}
     num_workers = int(_safe_get(cfg, "data.num_workers", 4))
-    ablation_mode = _get_ablation_mode(cfg)
     if ablation_mode != 'full':
         print(f"[INFO] Ablation mode: {ablation_mode}")
 
@@ -969,7 +967,7 @@ def _run_once(common: Dict[str, Any], run_idx: int, seed: int, runs: int) -> Dic
         or (split_meta or {}).get("actual_split_strategy")
         or (split_meta or {}).get("split_strategy_resolved")
         or (split_meta or {}).get("split_strategy")
-        or _display_resolved_split_strategy(common.get("data_cfg", {}).get("split_strategy", "auto"), dataset, model_task_type)
+        or _display_resolved_split_strategy(common.get("data_cfg", {}).get("split_strategy", "scaffold"), dataset, model_task_type)
     )
     if run_idx == 0:
         print(f"[INFO] Data split strategy (resolved): {resolved_split}")
@@ -1031,6 +1029,7 @@ def _run_once(common: Dict[str, Any], run_idx: int, seed: int, runs: int) -> Dic
     if run_idx == 0:
         print("[INFO] Building ProtoGNNDynamicMergingModel...", flush=True)
     model = ProtoGNNDynamicMergingModel(**model_args)
+    configure_readout(model, common["cfg"], train_loader)
     if run_idx == 0:
         print("[INFO] Moving model to device...", flush=True)
     model = model.to(device)
@@ -1072,6 +1071,9 @@ def _run_once(common: Dict[str, Any], run_idx: int, seed: int, runs: int) -> Dic
     runs_dir = os.path.join(_ROOT_DIR, "runs")
     os.makedirs(runs_dir, exist_ok=True)
     run_tag = common.get("run_tag", "")
+    variant = common["cfg"].get("ablation", {}).get("mode", "full")
+    if variant != "full":
+        run_tag = f"{variant}_{run_tag}".rstrip("_")
     tag_suffix = f"_{run_tag}" if run_tag else ""
     ckpt_path = os.path.join(runs_dir, f"best_{dataset}_{text_model}{tag_suffix}_run{run_idx+1}.pt")
 
@@ -1107,7 +1109,7 @@ def _run_once(common: Dict[str, Any], run_idx: int, seed: int, runs: int) -> Dic
             f"positive_loss_weight={float(common.get('positive_loss_weight', 1.0)):.4f}"
         )
         print(f"[INFO] ranking_loss_weight={float(common.get('ranking_loss_weight', 0.0)):.4f}")
-    best_val_auc = -1.0
+    best_val_auc = -math.inf
     epochs_no_improve = 0
 
     for epoch in range(int(num_epochs)):
@@ -1144,15 +1146,11 @@ def _run_once(common: Dict[str, Any], run_idx: int, seed: int, runs: int) -> Dic
 
             optimizer.zero_grad(set_to_none=True)
 
-            try:
-                logits, paper_losses = model(batch, text_data, descriptor_data=descriptor_data, return_paper_losses=True)
-                align_loss = paper_losses.get("align_loss", torch.tensor(0.0, device=device))
-                proto_loss = paper_losses.get("proto_loss", torch.tensor(0.0, device=device))
-            except Exception:
-                out = model(batch, text_data, descriptor_data=descriptor_data)
-                logits = out[0] if isinstance(out, (tuple, list)) else out
-                align_loss = torch.tensor(0.0, device=device)
-                proto_loss = torch.tensor(0.0, device=device)
+            logits, paper_losses = model(batch, text_data, descriptor_data=descriptor_data, return_paper_losses=True)
+            align_loss = paper_losses["align_loss"]
+            proto_loss = paper_losses["proto_loss"]
+            if model.structural_prototype is not None:
+                model.structural_prototype.stage(batch.graph_id, batch.y, logits, False, None)
 
             y = batch.y
             if not torch.is_tensor(y):
@@ -1220,6 +1218,8 @@ def _run_once(common: Dict[str, Any], run_idx: int, seed: int, runs: int) -> Dic
         train_loss = total_loss / max(1, len(train_loader))
 
         # Validation
+        if model.structural_prototype is not None:
+            model.structural_prototype.refresh()
         eval_model = model
         if ema_model is not None:
             if (epoch + 1) >= int(common.get("ema_start_epoch", 1)):
@@ -1237,15 +1237,10 @@ def _run_once(common: Dict[str, Any], run_idx: int, seed: int, runs: int) -> Dic
             text_data = _get_text_from_batch(batch, valid_text_embeddings, device)
             descriptor_data = _get_descriptor_from_batch(batch, descriptor_features, device)
 
-            try:
+            with torch.no_grad():
                 logits, paper_losses = eval_model(batch, text_data, descriptor_data=descriptor_data, return_paper_losses=True)
-                align_loss = paper_losses.get("align_loss", torch.tensor(0.0, device=device))
-                proto_loss = paper_losses.get("proto_loss", torch.tensor(0.0, device=device))
-            except Exception:
-                out = eval_model(batch, text_data, descriptor_data=descriptor_data)
-                logits = out[0] if isinstance(out, (tuple, list)) else out
-                align_loss = torch.tensor(0.0, device=device)
-                proto_loss = torch.tensor(0.0, device=device)
+            align_loss = paper_losses["align_loss"]
+            proto_loss = paper_losses["proto_loss"]
 
             y = batch.y
             if not torch.is_tensor(y):
@@ -1304,7 +1299,7 @@ def _run_once(common: Dict[str, Any], run_idx: int, seed: int, runs: int) -> Dic
             except Exception:
                 val_auc = float("nan")
 
-        improved = (not math.isnan(val_auc)) and (val_auc > best_val_auc)
+        improved = math.isfinite(val_auc) and val_auc > best_val_auc
         tag = " (best)" if improved else ""
         print(f"[Run {run_idx+1:02d}/{runs:02d} | Epoch {epoch+1:03d}/{int(num_epochs):03d}] "
               f"train_loss={train_loss:.4f} (pred={total_pred/max(1,len(train_loader)):.4f}, "
@@ -1331,8 +1326,10 @@ def _run_once(common: Dict[str, Any], run_idx: int, seed: int, runs: int) -> Dic
             except Exception:
                 pass
 
-    # Test using best checkpoint
-    if os.path.exists(ckpt_path):
+    # Test using the best checkpoint from this run.
+    if not math.isfinite(best_val_auc) or not os.path.exists(ckpt_path):
+        raise RuntimeError("No valid validation checkpoint")
+    with torch.no_grad():
         model.load_state_dict(torch.load(ckpt_path, map_location=device))
         print(f"[Run {run_idx+1:02d}] Loaded best checkpoint: {ckpt_path} (best val roc_auc={best_val_auc:.4f})")
 
@@ -1344,11 +1341,7 @@ def _run_once(common: Dict[str, Any], run_idx: int, seed: int, runs: int) -> Dic
             text_data = _get_text_from_batch(batch, test_text_embeddings, device)
             descriptor_data = _get_descriptor_from_batch(batch, descriptor_features, device)
 
-            try:
-                logits, _ = model(batch, text_data, descriptor_data=descriptor_data, return_paper_losses=False)
-            except Exception:
-                out = model(batch, text_data, descriptor_data=descriptor_data)
-                logits = out[0] if isinstance(out, (tuple, list)) else out
+            logits, _ = model(batch, text_data, descriptor_data=descriptor_data, return_paper_losses=False)
 
             y = batch.y
             if not torch.is_tensor(y):

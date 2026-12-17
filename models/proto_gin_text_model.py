@@ -1,4 +1,8 @@
 import torch
+from core.layer_aggregation import aggregate_layer_logits
+from models.atom_readout import atom_readout
+from models.token_attention import token_attention
+from core.audit import finite as audit_finite, fail as audit_fail
 import torch.nn as nn
 import torch.nn.functional as F
 
@@ -164,7 +168,7 @@ class ProtoGNNDynamicMergingModel(nn.Module):
         enable_graph_anchored_text_correction=False,
         text_correction_hidden_dim=128,
         text_correction_dropout=0.1,
-        enable_learnable_layer_aggregation=False,
+        enable_learnable_layer_aggregation=True,
         enable_descriptor_auxiliary_loss=False,
         descriptor_aux_dim=0,
         descriptor_aux_hidden_dim=128,
@@ -220,6 +224,9 @@ class ProtoGNNDynamicMergingModel(nn.Module):
         enable_paper_objectives: bool = True
     ):
         super().__init__()
+        self.token_cache = None
+        self.atom_scale = 0.0
+        self.structural_prototype = None
         
         # Task type validation and parameter setting
         self.task_type = task_type.lower()
@@ -272,7 +279,7 @@ class ProtoGNNDynamicMergingModel(nn.Module):
         self.text_num_layers = text_num_layers
         self.ablation_mode = str(ablation_mode).lower() if ablation_mode is not None else "full"
         if self.ablation_mode not in {"full", "graph_only", "text_only"}:
-            self.ablation_mode = "full"
+            raise ValueError(f"Unknown ablation_mode: {ablation_mode}")
         self.concat_fusion_ablation = bool(concat_fusion_ablation)
         if self.concat_fusion_ablation:
             print("[INFO] Fusion ablation active: concat")
@@ -358,13 +365,15 @@ class ProtoGNNDynamicMergingModel(nn.Module):
         self.enable_graph_anchored_text_correction = bool(enable_graph_anchored_text_correction)
         self.text_correction_hidden_dim = int(text_correction_hidden_dim)
         self.text_correction_dropout = float(text_correction_dropout)
-        self.enable_learnable_layer_aggregation = bool(enable_learnable_layer_aggregation)
-        self.enable_descriptor_auxiliary_loss = bool(enable_descriptor_auxiliary_loss)
+        if enable_multilayer_supervision and (not enable_learnable_layer_aggregation or layer_classif_weights is not None):
+            raise ValueError("Multilayer prediction now requires learnable softmax aggregation; remove fixed layer weights")
+        self.enable_learnable_layer_aggregation = True
+        self.enable_descriptor_auxiliary_loss = bool(enable_descriptor_auxiliary_loss) and self.ablation_mode == "full"
         self.descriptor_aux_dim = max(0, int(descriptor_aux_dim or 0))
         self.descriptor_aux_hidden_dim = max(1, int(descriptor_aux_hidden_dim))
         self.descriptor_aux_dropout = float(descriptor_aux_dropout)
         self.descriptor_aux_source = str(descriptor_aux_source or "last").strip().lower()
-        self.enable_descriptor_fusion_branch = bool(enable_descriptor_fusion_branch)
+        self.enable_descriptor_fusion_branch = bool(enable_descriptor_fusion_branch) and self.ablation_mode == "full"
         self.descriptor_fusion_dim = max(0, int(descriptor_fusion_dim or 0))
         self.descriptor_fusion_hidden_dim = max(1, int(descriptor_fusion_hidden_dim))
         self.descriptor_fusion_dropout = float(descriptor_fusion_dropout)
@@ -406,7 +415,7 @@ class ProtoGNNDynamicMergingModel(nn.Module):
         self.finegrained_contrastive_alpha = finegrained_contrastive_alpha
 
         # Paper objectives
-        self.enable_paper_objectives = bool(enable_paper_objectives)
+        self.enable_paper_objectives = bool(enable_paper_objectives) and self.ablation_mode == "full"
 
         # Build GNN layers / encoder
         self.molmcl_encoder = None
@@ -967,8 +976,10 @@ class ProtoGNNDynamicMergingModel(nn.Module):
             proto_identity[j, cls] = 1
         return proto_identity
 
-    def forward(
+    def _finite(self, value, name):
+        return audit_finite(value, name, self)
 
+    def forward(
         self,
         batch_data,
         text_data,
@@ -986,6 +997,14 @@ class ProtoGNNDynamicMergingModel(nn.Module):
         multi-modal merging logic called externally, etc.
         """
         ablation_mode = getattr(self, "ablation_mode", "full")
+        self._audit_batch = batch_data
+        text_inputs = None
+        if self.token_cache is not None:
+            text_inputs = self.token_cache.project(batch_data.graph_id, text_data, self.text_input_proj)
+        if ablation_mode != "text_only":
+            self._finite(batch_data.x, "graph input")
+        if ablation_mode != "graph_only" and torch.is_tensor(text_data):
+            self._finite(text_data, "text input")
 
         # 1) Encode text (strict graph_only disables real text features)
         if ablation_mode == "graph_only":
@@ -1048,20 +1067,29 @@ class ProtoGNNDynamicMergingModel(nn.Module):
         cross_layer_loss_total = torch.tensor(0.0, device=self.device)
 
         all_layer_logits = []
+        readout_keys = {}
         prev_graph_emb = None
 
         # For paper-style prototype interpretation (Appendix A.3): cache intermediate tensors when requested
         layer_node_features_list = [] if cache_interpret else None
 
         # ---- Graph encoder pass ----
-        if str(self.gnn_type).lower().startswith("molmcl") and (self.molmcl_encoder is not None):
+        if ablation_mode == "text_only":
+            for i, dim in enumerate(self.gnn_hidden_dims):
+                text_i = text_emb_list[self.layer_mapping[i]]
+                graph_i = text_i.new_zeros((text_i.size(0), dim))
+                layer_graph_emb_list.append(graph_i)
+                layer_graph_base_emb_list.append(graph_i)
+                layer_text_emb_list.append(text_i)
+        elif str(self.gnn_type).lower().startswith("molmcl") and (self.molmcl_encoder is not None):
             # Encode once with MolMCL (backbone + prompt aggregation)
             # Returns:
             #   graph_rep: (B, molmcl_emb_dim) composite representation
             #   layer_graph_reps: list[(B, molmcl_emb_dim)] per backbone layer (mean pooled)
             # Optionally:
             #   layer_node_reps: list[(num_nodes, molmcl_emb_dim)] for interpretability
-            request_node_reps = bool(cache_interpret) or (self.cross_attention_granularity == "token")
+            request_node_reps = (bool(self.atom_scale) or text_inputs is not None
+                                 or bool(cache_interpret) or self.cross_attention_granularity == "token")
             try:
                 mol_out = self.molmcl_encoder.encode(
                     batch_data,
@@ -1112,7 +1140,7 @@ class ProtoGNNDynamicMergingModel(nn.Module):
                             nf = layer_node_reps_src[-1]
                     except Exception:
                         nf = None
-                if nf is not None and self.cross_attention_granularity == "token":
+                if nf is not None and (text_inputs is not None or self.cross_attention_granularity == "token"):
                     node_tokens = self.molmcl_layer_projs[i](nf) if self.molmcl_layer_projs is not None else nf
                     graph_tokens_i, graph_token_mask_i = to_dense_batch(node_tokens, batch_idx)
 
@@ -1143,6 +1171,8 @@ class ProtoGNNDynamicMergingModel(nn.Module):
                         text_layer_idx,
                         graph_tokens=graph_tokens_i,
                         graph_token_mask=graph_token_mask_i,
+                        readout_keys=readout_keys,
+                        text_inputs=text_inputs,
                     )
                 elif not self._should_interact_at_layer(i):
                     pass
@@ -1315,7 +1345,7 @@ class ProtoGNNDynamicMergingModel(nn.Module):
             # classification / regression head input depends on ablation mode
             if ablation_mode == "text_only":
                 head_input = text_emb_i
-            elif self.concat_fusion_ablation:
+            elif self.concat_fusion_ablation and ablation_mode == "full":
                 head_input = self.concat_to_hidden[i](torch.cat([graph_emb_i, text_emb_i], dim=-1))
             else:
                 detach_cross_for_pred = (
@@ -1333,45 +1363,38 @@ class ProtoGNNDynamicMergingModel(nn.Module):
                     and ablation_mode == "full"
                     and not self.concat_fusion_ablation
                 ):
-                    graph_base_input = torch.where(
-                        torch.isfinite(graph_base_emb_i), graph_base_emb_i, torch.zeros_like(graph_base_emb_i)
-                    )
+                    graph_base_input = self._finite(graph_base_emb_i, "graph_base_emb_i")
                     if detach_cross_for_pred:
                         graph_cross_for_pred = graph_base_emb_i + (graph_emb_i - graph_base_emb_i).detach()
                     else:
                         graph_cross_for_pred = graph_emb_i
-                    graph_cross_input = torch.where(
-                        torch.isfinite(graph_cross_for_pred),
-                        graph_cross_for_pred,
-                        torch.zeros_like(graph_cross_for_pred),
-                    )
-                    text_gate_input = torch.where(
-                        torch.isfinite(text_emb_i), text_emb_i, torch.zeros_like(text_emb_i)
-                    )
+                    graph_cross_input = self._finite(graph_cross_for_pred, "graph_cross_for_pred")
+                    text_gate_input = self._finite(text_emb_i, "text_emb_i")
                     pred_gate_i = self.prediction_feature_gate_layers[i](
                         torch.cat([graph_base_input, graph_cross_input, text_gate_input], dim=-1)
                     )
                     head_input = pred_gate_i * graph_cross_input + (1.0 - pred_gate_i) * graph_base_input
 
             if self.enable_multilayer_supervision:
-                head_input = torch.where(torch.isfinite(head_input), head_input, torch.zeros_like(head_input))
-                logits_i = self.layer_classifiers[i](head_input)
+                head_input = self._finite(head_input, "head_input")
+                if self.atom_scale:
+                    if i not in readout_keys or layer_node_reps_src is None:
+                        raise RuntimeError("Missing atom states or text key for this interaction layer")
+                    nodes = self.molmcl_layer_projs[i](layer_node_reps_src[self.molmcl_layer_map[i]])
+                    logits_i = atom_readout(self.layer_classifiers[i], head_input, readout_keys[i],
+                                            nodes, batch_idx, self.atom_scale)
+                else:
+                    logits_i = self.layer_classifiers[i](head_input)
                 if (
                     self.enable_graph_anchored_text_correction
                     and self.task_type == "regression"
                     and ablation_mode == "full"
                     and not self.concat_fusion_ablation
                 ):
-                    graph_base_input = torch.where(
-                        torch.isfinite(graph_base_emb_i), graph_base_emb_i, torch.zeros_like(graph_base_emb_i)
-                    )
-                    text_corr_input = torch.where(
-                        torch.isfinite(text_emb_i), text_emb_i, torch.zeros_like(text_emb_i)
-                    )
+                    graph_base_input = self._finite(graph_base_emb_i, "graph_base_emb_i")
+                    text_corr_input = self._finite(text_emb_i, "text_emb_i")
                     text_corr_input = self.text_correction_text_projs[i](text_corr_input)
-                    text_corr_input = torch.where(
-                        torch.isfinite(text_corr_input), text_corr_input, torch.zeros_like(text_corr_input)
-                    )
+                    text_corr_input = self._finite(text_corr_input, "text_corr_input")
                     graph_logits_i = self.graph_branch_classifiers[i](graph_base_input)
                     corr_features_i = torch.cat(
                         [graph_base_input, text_corr_input, graph_base_input * text_corr_input], dim=-1
@@ -1383,19 +1406,15 @@ class ProtoGNNDynamicMergingModel(nn.Module):
                     and ablation_mode == "full"
                     and not self.concat_fusion_ablation
                 ):
-                    graph_base_input = torch.where(
-                        torch.isfinite(graph_base_emb_i), graph_base_emb_i, torch.zeros_like(graph_base_emb_i)
-                    )
-                    text_gate_input = torch.where(
-                        torch.isfinite(text_emb_i), text_emb_i, torch.zeros_like(text_emb_i)
-                    )
+                    graph_base_input = self._finite(graph_base_emb_i, "graph_base_emb_i")
+                    text_gate_input = self._finite(text_emb_i, "text_emb_i")
                     graph_logits_i = self.graph_branch_classifiers[i](graph_base_input)
                     mix_gate_i = self.mixture_gate_layers[i](torch.cat([graph_base_input, text_gate_input], dim=-1))
                     logits_i = mix_gate_i * logits_i + (1.0 - mix_gate_i) * graph_logits_i
                 all_layer_logits.append(logits_i)
             else:
                 if i == len(self.gnn_layers) - 1:
-                    head_input = torch.where(torch.isfinite(head_input), head_input, torch.zeros_like(head_input))
+                    head_input = self._finite(head_input, "head_input")
                     logits_i = self.layer_classifiers[-1](head_input)
                     if (
                         self.enable_graph_anchored_text_correction
@@ -1403,16 +1422,10 @@ class ProtoGNNDynamicMergingModel(nn.Module):
                         and ablation_mode == "full"
                         and not self.concat_fusion_ablation
                     ):
-                        graph_base_input = torch.where(
-                            torch.isfinite(graph_base_emb_i), graph_base_emb_i, torch.zeros_like(graph_base_emb_i)
-                        )
-                        text_corr_input = torch.where(
-                            torch.isfinite(text_emb_i), text_emb_i, torch.zeros_like(text_emb_i)
-                        )
+                        graph_base_input = self._finite(graph_base_emb_i, "graph_base_emb_i")
+                        text_corr_input = self._finite(text_emb_i, "text_emb_i")
                         text_corr_input = self.text_correction_text_projs[-1](text_corr_input)
-                        text_corr_input = torch.where(
-                            torch.isfinite(text_corr_input), text_corr_input, torch.zeros_like(text_corr_input)
-                        )
+                        text_corr_input = self._finite(text_corr_input, "text_corr_input")
                         graph_logits_i = self.graph_branch_classifiers[-1](graph_base_input)
                         corr_features_i = torch.cat(
                             [graph_base_input, text_corr_input, graph_base_input * text_corr_input], dim=-1
@@ -1424,12 +1437,8 @@ class ProtoGNNDynamicMergingModel(nn.Module):
                         and ablation_mode == "full"
                         and not self.concat_fusion_ablation
                     ):
-                        graph_base_input = torch.where(
-                            torch.isfinite(graph_base_emb_i), graph_base_emb_i, torch.zeros_like(graph_base_emb_i)
-                        )
-                        text_gate_input = torch.where(
-                            torch.isfinite(text_emb_i), text_emb_i, torch.zeros_like(text_emb_i)
-                        )
+                        graph_base_input = self._finite(graph_base_emb_i, "graph_base_emb_i")
+                        text_gate_input = self._finite(text_emb_i, "text_emb_i")
                         graph_logits_i = self.graph_branch_classifiers[-1](graph_base_input)
                         mix_gate_i = self.mixture_gate_layers[-1](torch.cat([graph_base_input, text_gate_input], dim=-1))
                         logits_i = mix_gate_i * logits_i + (1.0 - mix_gate_i) * graph_logits_i
@@ -1448,36 +1457,21 @@ class ProtoGNNDynamicMergingModel(nn.Module):
                 cross_layer_loss_total += self.consistency_mse(a, b)
             cross_layer_loss_total *= self.cross_layer_alpha
 
-        # combine
+        # Shared trainable softmax aggregation; single-layer mode has no aggregation.
         if self.enable_multilayer_supervision:
-            if self.enable_learnable_layer_aggregation:
-                weights = torch.softmax(self.layer_aggregation_logits[:len(all_layer_logits)], dim=0)
-                final_logits = 0
-                for w, out_i in zip(weights, all_layer_logits):
-                    final_logits = final_logits + w * out_i
-            elif self.layer_classif_weights is None:
-                final_logits = sum(all_layer_logits) / len(all_layer_logits)
-            else:
-                norm_factor = sum(self.layer_classif_weights)
-                final_logits = 0
-                for w, out_i in zip(self.layer_classif_weights, all_layer_logits):
-                    final_logits += w * out_i
-                final_logits /= (norm_factor + 1e-8)
+            final_logits = aggregate_layer_logits(all_layer_logits, self.layer_aggregation_logits)
         else:
             final_logits = all_layer_logits[-1]
 
-        # numerical safety for logits
-                # numerical safety for logits (do NOT hide NaNs silently)
-        if not hasattr(self, '_nonfinite_logits_warned'):
-            self._nonfinite_logits_warned = False
-        if (not self._nonfinite_logits_warned) and (not torch.isfinite(final_logits).all()):
-            bad = (~torch.isfinite(final_logits)).float().mean().item()
-            print(f"[WARN] Non-finite logits detected: ratio={bad:.6f}. Replacing with zeros (grad-safe).")
-            self._nonfinite_logits_warned = True
-        final_logits = torch.where(torch.isfinite(final_logits), final_logits, torch.zeros_like(final_logits))
+        self._finite(final_logits, "final_logits")
+
+        if ablation_mode == 'full' and self.descriptor_fusion_encoder is not None:
+            if descriptor_features is None or descriptor_features.shape != (final_logits.size(0), self.descriptor_fusion_dim):
+                audit_fail(self, 'Enabled descriptor fusion requires matching descriptor features')
 
         if (
-            self.descriptor_fusion_encoder is not None
+            ablation_mode == "full"
+            and self.descriptor_fusion_encoder is not None
             and descriptor_features is not None
             and self.task_type == "regression"
         ):
@@ -1485,13 +1479,11 @@ class ProtoGNNDynamicMergingModel(nn.Module):
             if desc_input.dim() == 1:
                 desc_input = desc_input.unsqueeze(0)
             if desc_input.size(0) == final_logits.size(0) and desc_input.size(1) == self.descriptor_fusion_dim:
-                desc_input = torch.where(torch.isfinite(desc_input), desc_input, torch.zeros_like(desc_input))
+                desc_input = self._finite(desc_input, "desc_input")
                 desc_emb = self.descriptor_fusion_encoder(desc_input)
-                desc_emb = torch.where(torch.isfinite(desc_emb), desc_emb, torch.zeros_like(desc_emb))
+                desc_emb = self._finite(desc_emb, "desc_emb")
                 graph_context = layer_graph_emb_list[-1]
-                graph_context = torch.where(
-                    torch.isfinite(graph_context), graph_context, torch.zeros_like(graph_context)
-                )
+                graph_context = self._finite(graph_context, "graph_context")
                 fusion_context = torch.cat([graph_context, desc_emb], dim=-1)
                 if self.descriptor_fusion_mode in {
                     "contextual_correction",
@@ -1510,9 +1502,7 @@ class ProtoGNNDynamicMergingModel(nn.Module):
                     final_logits = (1.0 - scaled_gate) * final_logits + scaled_gate * desc_logits
                 else:
                     final_logits = final_logits + float(self.descriptor_fusion_scale) * desc_gate * desc_logits
-                final_logits = torch.where(
-                    torch.isfinite(final_logits), final_logits, torch.zeros_like(final_logits)
-                )
+                final_logits = self._finite(final_logits, "final_logits")
 
         descriptor_aux_pred = None
         if self.descriptor_aux_head is not None and layer_graph_emb_list:
@@ -1525,17 +1515,9 @@ class ProtoGNNDynamicMergingModel(nn.Module):
                     descriptor_features = descriptor_features + w * feat_i
             else:
                 descriptor_features = layer_graph_emb_list[-1]
-            descriptor_features = torch.where(
-                torch.isfinite(descriptor_features),
-                descriptor_features,
-                torch.zeros_like(descriptor_features),
-            )
+            descriptor_features = self._finite(descriptor_features, "descriptor_features")
             descriptor_aux_pred = self.descriptor_aux_head(descriptor_features)
-            descriptor_aux_pred = torch.where(
-                torch.isfinite(descriptor_aux_pred),
-                descriptor_aux_pred,
-                torch.zeros_like(descriptor_aux_pred),
-            )
+            descriptor_aux_pred = self._finite(descriptor_aux_pred, "descriptor_aux_pred")
 
         # 4) Basic contrastive
         inter_class_contrastive_loss = torch.tensor(0.0, device=self.device)
@@ -1618,10 +1600,15 @@ class ProtoGNNDynamicMergingModel(nn.Module):
                         if need_paper_proto:
                             # Eq.(25)(26): prototype contrastive loss
                             paper_proto_loss = self._paper_proto_contrastive(proto_vec, proto_cid)
-            except Exception:
-                # keep zeros if anything goes wrong
-                paper_align_loss = torch.tensor(0.0, device=self.device)
-                paper_proto_loss = torch.tensor(0.0, device=self.device)
+                else:
+                    raise RuntimeError("Paper auxiliary objectives require unified prototypes")
+                for name, needed, loss in (("align", need_paper_align, paper_align_loss), ("proto", need_paper_proto, paper_proto_loss)):
+                    if needed:
+                        self._finite(loss, name)
+                        if self.training and torch.is_grad_enabled() and not loss.requires_grad:
+                            raise RuntimeError(f"Requested {name} objective has no gradient path")
+            except Exception as exc:
+                audit_fail(self, f"Paper auxiliary objective failed: {exc}")
 
         if ablation_mode in {"graph_only", "text_only"}:
             alignment_loss_total = torch.tensor(0.0, device=self.device)
@@ -1644,6 +1631,9 @@ class ProtoGNNDynamicMergingModel(nn.Module):
                 "layer_text_emb_list": layer_text_emb_list,
                 "batch_idx": batch_idx,
             }
+
+        if not self.training and self.structural_prototype is not None:
+            final_logits = self.structural_prototype.correct(final_logits, batch_data.graph_id)
 
         if return_features:
             # Return features for t-SNE visualization
@@ -1781,7 +1771,13 @@ class ProtoGNNDynamicMergingModel(nn.Module):
         text_layer_idx: int,
         graph_tokens: torch.Tensor | None = None,
         graph_token_mask: torch.Tensor | None = None,
+        readout_keys=None,
+        text_inputs=None,
     ):
+        if text_inputs is not None:
+            return token_attention(self, layer_idx, graph_emb_i, current_text_emb,
+                                   graph_tokens, graph_token_mask, text_inputs)
+
         use_token_attention = (
             self.cross_attention_granularity == "token"
             and self._token_cross_attention_available(graph_tokens, graph_token_mask, text_layer_idx)
@@ -1872,6 +1868,8 @@ class ProtoGNNDynamicMergingModel(nn.Module):
             graph_emb_i = updated_graph_2d.squeeze(1)
             current_text_emb = updated_text_2d.squeeze(1)
 
+        if self.atom_scale and readout_keys is not None:
+            readout_keys[layer_idx] = t2g  # key used in the final text-to-graph update
         return graph_emb_i, current_text_emb
 
     def _compute_prototype_distances(self, emb, prototype_vectors):
@@ -1884,15 +1882,15 @@ class ProtoGNNDynamicMergingModel(nn.Module):
         distance = -2.0 * xp + emb_sq + p_sq
 
         # numerical safety: distance should be >= 0
-        distance = torch.nan_to_num(distance, nan=0.0, posinf=0.0, neginf=0.0)
+        distance = self._finite(distance, "distance")
         distance = torch.clamp(distance, min=0.0)
 
         min_distances = torch.min(distance, dim=1)[0]
-        min_distances = torch.nan_to_num(min_distances, nan=0.0, posinf=0.0, neginf=0.0)
+        min_distances = self._finite(min_distances, "min_distances")
 
         # similarity used in ProtoPNet-style objectives
         similarity = torch.log((distance + 1.0) / (distance + self.epsilon))
-        similarity = torch.nan_to_num(similarity, nan=0.0, posinf=0.0, neginf=0.0)
+        similarity = self._finite(similarity, "similarity")
         return similarity, min_distances
 
 
@@ -1906,7 +1904,7 @@ class ProtoGNNDynamicMergingModel(nn.Module):
         # 关键：不要用 -inf 去 mask，否则 softmax 会产生精确 0，后续 KL 里会出现 0*log(0) -> NaN 梯度
         if sim is None:
             return None
-        sim = torch.nan_to_num(sim, nan=-1e4, posinf=1e4, neginf=-1e4)
+        sim = self._finite(sim, "sim")
 
         if k is None or int(k) <= 0:
             sim_ = sim - sim.max(dim=1, keepdim=True).values
@@ -1941,8 +1939,8 @@ class ProtoGNNDynamicMergingModel(nn.Module):
             return torch.tensor(0.0, device=self.device)
         eps = 1e-8
 
-        g = torch.nan_to_num(alpha_g, nan=0.0, posinf=0.0, neginf=0.0)
-        t = torch.nan_to_num(alpha_t, nan=0.0, posinf=0.0, neginf=0.0)
+        g = self._finite(alpha_g, "alpha_g")
+        t = self._finite(alpha_t, "alpha_t")
 
         g = torch.clamp(g, min=eps)
         t = torch.clamp(t, min=eps)
@@ -1950,7 +1948,7 @@ class ProtoGNNDynamicMergingModel(nn.Module):
         t = t / t.sum(dim=1, keepdim=True).clamp(min=eps)
 
         kl = (g * (torch.log(g) - torch.log(t))).sum(dim=1).mean()
-        return torch.nan_to_num(kl, nan=0.0, posinf=0.0, neginf=0.0)
+        return self._finite(kl, "kl")
     def _paper_proto_contrastive(self, prototypes, proto_class_identity):
         """Prototype contrastive loss.
 
@@ -1979,9 +1977,8 @@ class ProtoGNNDynamicMergingModel(nn.Module):
             # K-means clustering on prototype vectors to form 2 pseudo-classes
             try:
                 same_class_mask = self._kmeans_prototype_clustering(proto, n_clusters=2).to(sim.device)
-            except Exception:
-                # fallback: treat all as same class
-                same_class_mask = torch.ones_like(sim, dtype=torch.bool)
+            except Exception as exc:
+                raise RuntimeError('Prototype K-means clustering failed') from exc
             pos_mask = same_class_mask & (~diag)
         else:
             if proto_class_identity is None:
@@ -2034,15 +2031,15 @@ class ProtoGNNDynamicMergingModel(nn.Module):
         eps = 1e-8
         g = F.softmax(graph_sim - graph_sim.max(dim=1, keepdim=True).values, dim=1)
         t = F.softmax(text_sim - text_sim.max(dim=1, keepdim=True).values, dim=1)
-        g = torch.clamp(torch.nan_to_num(g, nan=0.0, posinf=0.0, neginf=0.0), min=eps)
-        t = torch.clamp(torch.nan_to_num(t, nan=0.0, posinf=0.0, neginf=0.0), min=eps)
+        g = torch.clamp(self._finite(g, "g"), min=eps)
+        t = torch.clamp(self._finite(t, "t"), min=eps)
         g = g / g.sum(dim=1, keepdim=True).clamp(min=eps)
         t = t / t.sum(dim=1, keepdim=True).clamp(min=eps)
 
         kl_gt = (t * (torch.log(t) - torch.log(g))).sum(dim=1).mean()
         kl_tg = (g * (torch.log(g) - torch.log(t))).sum(dim=1).mean()
         out = 0.5 * (kl_gt + kl_tg)
-        out = torch.nan_to_num(out, nan=0.0, posinf=0.0, neginf=0.0)
+        out = self._finite(out, "out")
         return self.proto_alignment_alpha * out
 
     def _top_k_sparsify(self, sim, k=5):
@@ -2320,7 +2317,7 @@ class ProtoGNNDynamicMergingModel(nn.Module):
             return same_class_mask
 
         x = prototype_vectors.detach().float()
-        x = torch.where(torch.isfinite(x), x, torch.zeros_like(x))
+        x = self._finite(x, "x")
         n_clusters = max(1, min(int(n_clusters), P))
         if n_clusters == 1:
             cluster_labels = torch.zeros(P, device=prototype_vectors.device, dtype=torch.long)

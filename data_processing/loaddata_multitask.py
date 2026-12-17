@@ -29,6 +29,9 @@ except Exception:
     train_test_split = None
 
 
+from data_processing.scaffold_split import split_options, split_and_record, record_partition
+
+
 def _project_root() -> str:
     return os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 
@@ -49,6 +52,14 @@ def _resolve_processed_dir(dataset: str, cfg: Dict[str, Any]) -> str:
         ])
 
     root = _project_root()
+    if cfg.get('data_root'):
+        data_root = os.path.abspath(os.path.join(root, str(cfg['data_root'])))
+        official_dir = os.path.join(data_root, f'processed_{dataset}')
+        if data_cfg.get('split_protocol') == 'scage_official_scaffold_v1':
+            if not os.path.isdir(official_dir):
+                raise FileNotFoundError(f'SCAGE official feature cache must be prepared first: {official_dir}')
+            return official_dir
+        cand_dirs.insert(0, official_dir)
     cand_dirs.extend([
         os.path.join(root, "processed_data", dataset),
         os.path.join(root, "data", f"processed_{dataset}"),
@@ -392,9 +403,11 @@ def load_data(
     if int(text_emb.shape[0]) != int(n_graphs):
         raise RuntimeError(
             f"Graph/Text size mismatch: graphs={n_graphs} vs text_emb={int(text_emb.shape[0])}\n"
-            f"graphs_path={graphs_path}\ntext_path={text_path}"
+            f"graphs_path={graphs_path}\ntext_model={text_model}"
         )
 
+    split_strategy, seed = split_options(cfg)
+    scaffold_parts = split_and_record(graphs, dataset, processed_dir, cfg) if split_strategy == "scaffold" else None
     _ensure_graph_ids(graphs)
     _fix_multitask_y_inplace(graphs)
 
@@ -413,17 +426,14 @@ def load_data(
     except Exception:
         y_mat = None
 
-    data_cfg_seed = cfg.get("data", {}) if isinstance(cfg.get("data", {}), dict) else {}
-    seed = int(data_cfg_seed.get("split_seed", cfg.get("seed", 42)) or 42)
-    split_strategy = str(data_cfg_seed.get("split_strategy", cfg.get("split_strategy", "auto")) or "auto")
-    train_idx, valid_idx, test_idx = _split_indices(
-        n_graphs,
-        seed=seed,
-        y_multilabel=y_mat,
-        split_strategy=split_strategy,
-    )
+    if scaffold_parts is not None:
+        train_idx, valid_idx, test_idx = scaffold_parts
+    else:
+        train_idx, valid_idx, test_idx = _split_indices(
+            n_graphs, seed=seed, y_multilabel=y_mat, split_strategy=split_strategy)
+        record_partition(graphs, dataset, processed_dir, cfg, (train_idx, valid_idx, test_idx))
 
-    # Speed path: attach one text embedding to each graph.
+    # Attach the matching text embedding to each graph.
     data_cfg = cfg.get("data", {}) if isinstance(cfg.get("data", {}), dict) else {}
     attach_text_embed = bool(data_cfg.get("attach_text_embed", True))
     if attach_text_embed:

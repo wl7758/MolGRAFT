@@ -17,41 +17,52 @@ text_model_type: scibert
 # ----------------------------------------------------------------------------
 device: cuda
 num_epochs: 100
-batch_size: 128
+batch_size: 256
 lr: 0.00008
 weight_decay: 0.0001
 cosine_Tmax: 100
 scheduler: cosine
 
-# Ensure prototype alignment / contrastive losses are enabled from epoch 1
-# pred_only_epochs: 0
-# warmup_epochs: 0
+# Make the single-task training schedule explicit.
+pred_only_epochs: 5
+warmup_epochs: 20
 
-# MolGRAFT loss weights (paper Eq.29)
+# MolGRAFT loss weights after warmup
 prediction_loss_weight: 0.9
 alignment_loss_weight: 0.9
 contrastive_loss_weight: 0.9
 
 # ----------------------------------------------------------------------------
-# Data split (runtime split)
+# Fixed scaffold split
 # ----------------------------------------------------------------------------
+data_root: data/scage_official
 data:
-  split_strategy: auto
+  split_protocol: scage_official_scaffold_v1
+  split_strategy: scaffold
   split_seed: 42
   val_ratio: 0.1
   test_ratio: 0.1
+  num_workers: 0
 
 
 # ----------------------------------------------------------------------------
-# Ablation
+# Readout and ablations
 # ----------------------------------------------------------------------------
+readout:
+  atom_scale: 0.375
+  structural_gain: 2.0
+  landmarks: 96
+  fingerprint_weight: 0.25
+  ridge: 2.0
+
 ablation:
-  mode: full   # full / graph_only / text_only
+  mode: full   # full / graph_only / text_only / cross_attention / without_prototype
 
 # ----------------------------------------------------------------------------
 # Model args
 # ----------------------------------------------------------------------------
 model_args:
+  enable_learnable_layer_aggregation: true
   # 允许写 auto；main 会用 task_type 覆盖
   task_type: classification
   # ---- Graph encoder ----
@@ -64,6 +75,7 @@ model_args:
   text_input_projection_dim: 256
   text_hidden_dim: 256
   text_num_layers: 4
+  cross_modal_update_scale: 1.0
   concat_fusion_ablation: false    #true时为仅拼接，false为正常（开启crossattention）
 
   # ---- Classification (single-task) ----

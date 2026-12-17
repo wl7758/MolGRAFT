@@ -6,6 +6,7 @@ Supports automatic downloading of standard molecular datasets from MoleculeNet
 """
 
 import os
+import gzip
 import sys
 import argparse
 import urllib.request
@@ -13,67 +14,67 @@ from pathlib import Path
 
 DATASETS = {
     "bace": {
-        "url": "https://deepchemdata.s3-us-west-1.amazonaws.com/datasets/bace.csv",
+        "url": "https://deepchemdata.s3.us-west-1.amazonaws.com/datasets/bace.csv",
         "filename": "bace.csv",
         "description": "BACE-1 inhibitors (1,513 molecules) - Classification",
         "task_type": "classification"
     },
     "bbbp": {
-        "url": "https://deepchemdata.s3-us-west-1.amazonaws.com/datasets/BBBP.csv", 
+        "url": "https://deepchemdata.s3.us-west-1.amazonaws.com/datasets/BBBP.csv",
         "filename": "BBBP.csv",
         "description": "Blood-brain barrier penetration (2,039 molecules) - Classification",
         "task_type": "classification"
     },
     "hiv": {
-        "url": "https://deepchemdata.s3-us-west-1.amazonaws.com/datasets/HIV.csv",
+        "url": "https://deepchemdata.s3.us-west-1.amazonaws.com/datasets/HIV.csv",
         "filename": "hiv.csv", 
         "description": "HIV replication inhibition (41,127 molecules) - Classification",
         "task_type": "classification"
     },
     "clintox": {
-        "url": "https://deepchemdata.s3-us-west-1.amazonaws.com/datasets/clintox.csv",
+        "url": "https://deepchemdata.s3.us-west-1.amazonaws.com/datasets/clintox.csv.gz",
         "filename": "clintox.csv",
-        "description": "Clinical trial toxicity (1,478 molecules) - Classification",
+        "description": "Clinical trial toxicity (1,477 processed molecules) - Multi-label Classification",
         "task_type": "classification"
     },
     "tox21": {
-        "url": "https://deepchemdata.s3-us-west-1.amazonaws.com/datasets/tox21.csv",
+        "url": "https://deepchemdata.s3.us-west-1.amazonaws.com/datasets/tox21.csv.gz",
         "filename": "tox21.csv",
-        "description": "Toxicity across 21 targets (7,831 molecules) - Multi-label Classification",
+        "description": "Toxicity across 12 endpoints (7,831 molecules) - Multi-label Classification",
         "task_type": "classification"
     },
     "muv": {
-        "url": "https://deepchemdata.s3-us-west-1.amazonaws.com/datasets/muv.csv",
+        "url": "https://deepchemdata.s3.us-west-1.amazonaws.com/datasets/muv.csv",
         "filename": "muv.csv",
         "description": "Maximum unbiased validation (93,087 molecules) - Classification",
         "task_type": "classification"
     },
     "sider": {
-        "url": "https://deepchemdata.s3-us-west-1.amazonaws.com/datasets/sider.csv",
+        "url": "https://deepchemdata.s3.us-west-1.amazonaws.com/datasets/sider.csv.gz",
         "filename": "sider.csv",
         "description": "Side effect resource (1,427 molecules) - Multi-label Classification",
         "task_type": "classification"
     },
     "toxcast": {
-        "url": "https://deepchemdata.s3-us-west-1.amazonaws.com/datasets/toxcast_data.csv",
+        "url": "https://deepchemdata.s3.us-west-1.amazonaws.com/datasets/toxcast_data.csv.gz",
         "filename": "toxcast.csv",
-        "description": "ToxCast toxicity forecaster (8,575 molecules) - Multi-label Classification",
+        "description": "ToxCast toxicity forecaster (8,576 processed molecules) - Multi-label Classification",
         "task_type": "classification"
     },
     "esol": {
-        "url": "https://deepchemdata.s3-us-west-1.amazonaws.com/datasets/delaney-processed.csv",
+        "url": "https://deepchemdata.s3.us-west-1.amazonaws.com/datasets/delaney-processed.csv",
         "filename": "esol.csv",
         "description": "ESOL aqueous solubility (1,128 molecules) - Regression",
         "task_type": "regression"
     },
     "freesolv": {
-        "url": "https://deepchemdata.s3-us-west-1.amazonaws.com/datasets/SAMPL.csv",
+        "url": "https://deepchemdata.s3.us-west-1.amazonaws.com/datasets/SAMPL.csv",
         "filename": "freesolv.csv",
         "description": "FreeSolv hydration free energy (642 molecules) - Regression",
         "task_type": "regression"
     },
     "lipophilicity": {
-        "url": "https://deepchemdata.s3-us-west-1.amazonaws.com/datasets/Lipophilicity.csv",
+        "url": "https://deepchemdata.s3.us-west-1.amazonaws.com/datasets/Lipophilicity.csv",
         "filename": "lipophilicity.csv",
         "description": "Lipophilicity octanol-water distribution coefficient (4,200 molecules) - Regression",
         "task_type": "regression"
@@ -88,7 +89,17 @@ def download_file(url: str, filepath: str, description: str = ""):
     
     try:
         os.makedirs(os.path.dirname(filepath), exist_ok=True)
-        urllib.request.urlretrieve(url, filepath)
+        # Read the complete response before replacing an existing CSV. A partial
+        # download must never be reused as a complete input on the next run.
+        with urllib.request.urlopen(url, timeout=60) as response:
+            payload = response.read()
+        if url.endswith(".gz"):
+            payload = gzip.decompress(payload)
+        if not payload or b"," not in payload.split(b"\n", 1)[0]:
+            raise ValueError("Expected a nonempty CSV file")
+        tmp = Path(str(filepath) + ".partial")
+        tmp.write_bytes(payload)
+        tmp.replace(filepath)
         if os.path.exists(filepath) and os.path.getsize(filepath) > 0:
             size_mb = os.path.getsize(filepath) / 1024 / 1024
             print(f"✅ Download successful! File size: {size_mb:.2f} MB\n")
@@ -134,11 +145,11 @@ Supported datasets:
     bace     - BACE-1 inhibitors (1,513 molecules)
     bbbp     - Blood-brain barrier penetration (2,039 molecules) 
     hiv      - HIV replication inhibition (41,127 molecules)
-    clintox  - Clinical trial toxicity (1,478 molecules)
-    tox21    - Toxicity across 21 targets (7,831 molecules)
+    clintox  - Clinical trial toxicity (1,477 processed molecules)
+    tox21    - Toxicity across 12 endpoints (7,831 molecules)
     muv      - Maximum unbiased validation (93,087 molecules)
     sider    - Side effect resource (1,427 molecules)
-    toxcast  - Toxicity forecaster (8,575 molecules)
+    toxcast  - Toxicity forecaster (8,576 processed molecules)
   
   Regression Tasks:
     esol          - Aqueous solubility (1,128 molecules)
@@ -202,7 +213,7 @@ Examples:
         config = DATASETS[dataset_name]
         filepath = os.path.join(root_dir, config["filename"])
         
-        if os.path.exists(filepath) and not args.force:
+        if os.path.isfile(filepath) and os.path.getsize(filepath) > 0 and not args.force:
             size_mb = os.path.getsize(filepath) / 1024 / 1024
             print(f"⏭️  Skip {dataset_name.upper()}: File already exists ({size_mb:.2f} MB)")
             success_count += 1
@@ -216,7 +227,8 @@ Examples:
     if success_count == total_count:
         print("✅ All datasets downloaded successfully!")
         print("\n🚀 Next you can run:")
-        print("   python data/process_raw_datasets.py --dataset bace --model bert")
+        print(f'   cd "{root_dir}"')
+        print(f"   python process_raw_datasets.py --dataset {args.datasets[0]} --model scibert --scibert_path allenai/scibert_scivocab_uncased")
     else:
         print("⚠️  Some datasets failed to download, please check network connection and retry")
         sys.exit(1)
