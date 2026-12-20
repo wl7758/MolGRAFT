@@ -34,7 +34,7 @@ Run all commands from the repository root unless a step explicitly says otherwis
 
 ### 1. Clone the repository and obtain the checkpoint
 
-Access to this private repository requires an authorized GitHub account. Download the GIN checkpoint from [MolMCL](https://github.com/yuewan2/MolMCL) and place it at `checkpoint/zinc-gnn_best.pt`.
+Download the GIN checkpoint from [MolMCL](https://github.com/yuewan2/MolMCL) and place it at `checkpoint/zinc-gnn_best.pt`.
 
 ```bash
 git clone https://github.com/wl7758/MolGRAFT.git
